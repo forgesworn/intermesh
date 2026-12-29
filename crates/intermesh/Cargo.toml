@@ -15,8 +15,8 @@ description = "CLI daemon bridging Meshtastic, MeshCore, and Nostr"
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
-intermesh-core = { version = "0.3.0", path = "../intermesh-core", features = ["serde"] }
-intermesh-nostr = { version = "0.3.0", path = "../intermesh-nostr" }
+intermesh-core = { version = "0.3.1", path = "../intermesh-core", features = ["serde"] }
+intermesh-nostr = { version = "0.3.1", path = "../intermesh-nostr" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

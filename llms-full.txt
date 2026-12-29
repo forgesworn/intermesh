@@ -4,7 +4,7 @@
 
 Repository: https://github.com/forgesworn/intermesh
 Primary mirror: Forge -> GitHub (`forgesworn/intermesh`)
-Crate version: `0.3.0` | Rust MSRV: `1.94` | Licence: `MIT`
+Crate version: `0.3.1` | Rust MSRV: `1.94` | Licence: `MIT`
 
 ---
 
@@ -376,11 +376,12 @@ cargo deny check advisories licenses bans sources
 
 ---
 
-## 9. Verification Status (`0.3.0`)
+## 9. Verification Status (`0.3.1`)
 
 - **Automated workspace tests:** `intermesh-core` vector tests (13) + robustness fuzz tests (2), `intermesh-nostr` tests (7), `intermesh` E2E + CLI/KithMoot/NIP-42 tests (15) + unit test (1), and doc-tests (4) pass on Linux, macOS, and offline Forge CI (`cargo audit` 0 advisories; `cargo deny check` passing).
 - **Physical radio bench verified:**
   - Live **4-radio offline Mode 1 bidirectional** RF bridge: two physical Meshtastic radios (`EU_868 LongFast` `869.525 MHz`) bridged offline to two physical MeshCore `Heltec V4 OLED` (`v1.19.0`) radios (`EU/UK Narrow` `869.618 MHz`) with zero Nostr and zero internet:
-    - MeshCore -> Meshtastic: `[bench] mc2mt-ota-v021` delivered over LoRa and received by the peer Meshtastic radio at `SNR +5.0 dB / RSSI -22 dBm`.
-    - Meshtastic -> MeshCore: `[bench] mt2mc-ota-v021` delivered over LoRa and received by the peer MeshCore radio at `SNR +14.25 dB` (`meshcore_send_confirmed` `trip_ms=1017`), with persisted dedup/airtime in `status --json` and clean `SIGTERM` flush.
+    - MeshCore -> Meshtastic `@alias` DM delivered over LoRa and received by the peer Meshtastic radio at `SNR +6.0 dB / RSSI -27 dBm`.
+    - Meshtastic -> MeshCore `@alias` DM (`SNR +12.5 dB`, `trip_ms=1148`), `PORT_TELEMETRY_APP` (`SNR +12.25 dB`, `trip_ms=1280`), and synthetic 2-decimal `PORT_POSITION_APP` (`51.51,-0.13 alt=42m`, `SNR +11.75 dB`, `trip_ms=1148`) delivered and confirmed via `meshcore_send_confirmed`, with live `intermesh check` `[[contacts]]` validation, persisted dedup/airtime in `status --json`, and clean `SIGTERM` flush.
   - Live bidirectional `EU_868 LongFast` LoRa DM pass across two hosts over Nostr NIP-17/44, plus MeshCore `companion-v1.19.0` USB handshake and restart deduplication.
+- **Debian `.deb` & Linux binary compatibility:** built against `glibc 2.36` in `rust:1.94-bookworm` (`-Zxz`, `Depends: libc6 (>= 2.36)`) and verified via `dpkg -i` on Debian 12 Bookworm and Debian 13 Trixie (`arm64` and `amd64`).

@@ -2,6 +2,12 @@
 
 All notable changes to `intermesh` are recorded in this file.
 
+## [0.3.1] - 2026-12-29
+
+### Fixed
+- Built Linux `x86_64` and `arm64` release binaries inside `rust:1.94-bookworm` (`glibc 2.36`) to eliminate `GLIBC_2.39` runtime errors on Debian 12 Bookworm and Raspberry Pi OS Bookworm.
+- Switched `.deb` packaging (`scripts/build-deb.sh`) to `-Zxz` compression with `Depends: libc6 (>= 2.36)` and added a `debian:bookworm-slim` `dpkg -i` + GLIBC symbol check in `release-binaries.yml`.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

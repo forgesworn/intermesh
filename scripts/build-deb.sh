@@ -57,7 +57,7 @@ Architecture: ${DEB_ARCH}
 Maintainer: TheCryptoDonkey <TheCryptoDonkey@users.noreply.github.com>
 Homepage: https://forgesworn.dev
 Installed-Size: ${INSTALLED_SIZE}
-Depends: libc6
+Depends: libc6 (>= 2.36)
 Description: Clean-room MIT bridge for Meshtastic, MeshCore, Nostr, and KithMoot
  intermesh bridges stock Meshtastic and MeshCore LoRa radios locally over USB
  serial or TCP and across distances using end-to-end encrypted NIP-17/44 Nostr
@@ -68,6 +68,6 @@ chmod 0644 "$STAGE/DEBIAN/control"
 
 mkdir -p "$OUT_DIR"
 DEB_FILE="${OUT_DIR}/intermesh_${VERSION}_${DEB_ARCH}.deb"
-dpkg-deb --root-owner-group --build "$STAGE" "$DEB_FILE"
+dpkg-deb -Zxz --root-owner-group --build "$STAGE" "$DEB_FILE"
 dpkg-deb --info "$DEB_FILE"
 dpkg-deb --contents "$DEB_FILE"

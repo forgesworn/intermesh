@@ -23,9 +23,11 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             deb_arch: amd64
+            build_image: rust:1.94-bookworm
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             deb_arch: arm64
+            build_image: rust:1.94-bookworm
           - os: macos-latest
             target: aarch64-apple-darwin
           - os: macos-15-intel
@@ -51,12 +53,14 @@ jobs:
                   sys.exit(f"{pkg} version {versions.get(pkg)} != {tag[1:]}")
           PY
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - run: cargo build --workspace --release --locked
-      - name: Smoke test and package tarball and Debian package
+        if: ${{ !matrix.build_image }}
+      - if: ${{ !matrix.build_image }}
+        run: cargo build --workspace --release --locked
+      - name: Smoke test and package tarball (macOS)
+        if: ${{ !matrix.build_image }}
         env:
           RELEASE_TAG: ${{ inputs.tag }}
           TARGET: ${{ matrix.target }}
-          DEB_ARCH: ${{ matrix.deb_arch }}
         run: |
           set -euo pipefail
           strip target/release/intermesh || true
@@ -70,10 +74,70 @@ jobs:
           cp -r examples deploy "$stage/"
           mkdir -p dist
           tar -C "$stage" -czf "dist/intermesh-${RELEASE_TAG}-${TARGET}.tar.gz" .
-          if [ -n "${DEB_ARCH:-}" ]; then
-            chmod +x scripts/build-deb.sh
-            ./scripts/build-deb.sh "${RELEASE_TAG#v}" "$DEB_ARCH" target/release/intermesh dist
-          fi
+      - name: Build, verify GLIBC baseline, and package tarball and Debian package (Linux)
+        if: ${{ matrix.build_image }}
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          TARGET: ${{ matrix.target }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          BUILD_IMAGE: ${{ matrix.build_image }}
+        run: |
+          set -euo pipefail
+          mkdir -p target dist
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CARGO_HOME=/tmp/cargo-home \
+            -e RELEASE_TAG="$RELEASE_TAG" \
+            -e TARGET="$TARGET" \
+            -e DEB_ARCH="$DEB_ARCH" \
+            -v "$PWD:/work" \
+            -w /work \
+            "$BUILD_IMAGE" \
+            sh -eu -c '
+              mkdir -p "$CARGO_HOME"
+              cargo build --workspace --release --locked
+              strip target/release/intermesh || true
+              version_out="$(./target/release/intermesh --version)"
+              echo "Built: $version_out"
+              test "$version_out" = "intermesh ${RELEASE_TAG#v}"
+              ./target/release/intermesh --help >/dev/null
+              if readelf --version-info -W target/release/intermesh | grep -Eq "Name: GLIBC_2\.(3[789]|4[0-9])"; then
+                echo "error: binary requires GLIBC newer than 2.36" >&2
+                readelf --version-info -W target/release/intermesh | grep -E "Name: GLIBC_" >&2
+                exit 1
+              fi
+              stage="stage-${TARGET}"
+              rm -rf "$stage"
+              mkdir -p "$stage"
+              cp target/release/intermesh LICENSE THIRD_PARTY_NOTICES.md README.md llms.txt "$stage/"
+              cp -r examples deploy "$stage/"
+              tar -C "$stage" -czf "dist/intermesh-${RELEASE_TAG}-${TARGET}.tar.gz" .
+              chmod +x scripts/build-deb.sh
+              ./scripts/build-deb.sh "${RELEASE_TAG#v}" "$DEB_ARCH" target/release/intermesh dist
+            '
+      - name: Smoke test Debian package in Debian 12 Bookworm
+        if: ${{ matrix.deb_arch }}
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          docker run --rm \
+            -e VERSION="$VERSION" \
+            -e DEB_ARCH="$DEB_ARCH" \
+            -v "$PWD/dist:/pkg:ro" \
+            debian:bookworm-slim \
+            sh -eu -c '
+              dpkg -i "/pkg/intermesh_${VERSION}_${DEB_ARCH}.deb"
+              out="$(intermesh --version 2>&1)"
+              echo "Bookworm smoke: $out"
+              test "$out" = "intermesh ${VERSION}"
+              intermesh keygen --json >/dev/null
+              intermesh ports --json >/dev/null
+              dpkg -P intermesh
+            '
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ matrix.target }}
