@@ -10,6 +10,7 @@ use intermesh_core::model::Message;
 use intermesh_core::router::{DropReason, OutboundAction, RouteDecision, Router};
 
 use crate::config::{load_nostr_identity, Config};
+use crate::connectors::kithmoot::{self, KithMootOutbound};
 use crate::connectors::meshcore::{self, MeshcoreOutbound};
 use crate::connectors::meshtastic::{self, MeshtasticOutbound};
 use crate::connectors::nostr::{self, NostrOutbound};
@@ -20,6 +21,7 @@ use crate::state::StateStore;
 pub struct DaemonHandle {
     shutdown_tx: watch::Sender<bool>,
     join: JoinHandle<Result<(), String>>,
+    km_join: Option<JoinHandle<()>>,
     pub state: Arc<Mutex<StateStore>>,
     pub nostr_npub: Option<String>,
 }
@@ -28,9 +30,14 @@ impl DaemonHandle {
     /// Signals all connectors and the router loop to stop and waits for final state flush.
     pub async fn shutdown(self) -> Result<(), String> {
         let _ = self.shutdown_tx.send(true);
-        self.join
+        let res = self
+            .join
             .await
-            .map_err(|e| format!("daemon task join error: {e}"))?
+            .map_err(|e| format!("daemon task join error: {e}"))?;
+        if let Some(km) = self.km_join {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(4), km).await;
+        }
+        res
     }
 }
 
@@ -38,6 +45,7 @@ impl DaemonHandle {
 pub async fn start(cfg: Config) -> Result<DaemonHandle, String> {
     cfg.validate()?;
     let (direct_routes, channel_routes) = cfg.build_routes()?;
+    let kithmoot_routes = cfg.build_kithmoot_routes()?;
 
     let store = StateStore::open(cfg.bridge.state_file.clone())?;
     let dedup = store.restore_dedup(
@@ -51,7 +59,8 @@ pub async fn start(cfg: Config) -> Result<DaemonHandle, String> {
         cfg.bridge.max_chunks,
         dedup,
         RateLimiter::new(cfg.bridge.per_source_per_min, cfg.bridge.global_per_min),
-    );
+    )
+    .with_kithmoot_routes(kithmoot_routes);
 
     let route_nostr_pubkeys: Vec<[u8; 32]> = cfg
         .direct_routes
@@ -109,6 +118,19 @@ pub async fn start(cfg: Config) -> Result<DaemonHandle, String> {
         )
     });
 
+    let (km_tx, km_join) = match cfg.kithmoot.clone() {
+        Some(km_cfg) => {
+            let (tx, join) = kithmoot::spawn(
+                km_cfg,
+                inbound_tx.clone(),
+                cfg.bridge.log_format,
+                shutdown_rx.clone(),
+            );
+            (Some(tx), Some(join))
+        }
+        None => (None, None),
+    };
+
     let log_fmt = cfg.bridge.log_format;
     let state_loop = state.clone();
     let mut loop_shutdown = shutdown_rx;
@@ -139,6 +161,7 @@ pub async fn start(cfg: Config) -> Result<DaemonHandle, String> {
                                 mt_tx.as_ref(),
                                 mc_tx.as_ref(),
                                 nostr_tx.as_ref(),
+                                km_tx.as_ref(),
                                 log_fmt,
                             )
                             .await;
@@ -173,6 +196,7 @@ pub async fn start(cfg: Config) -> Result<DaemonHandle, String> {
     Ok(DaemonHandle {
         shutdown_tx,
         join,
+        km_join,
         state,
         nostr_npub,
     })
@@ -183,6 +207,7 @@ async fn dispatch_actions(
     mt_tx: Option<&mpsc::Sender<MeshtasticOutbound>>,
     mc_tx: Option<&mpsc::Sender<MeshcoreOutbound>>,
     nostr_tx: Option<&mpsc::Sender<NostrOutbound>>,
+    km_tx: Option<&mpsc::Sender<KithMootOutbound>>,
     log_fmt: crate::config::LogFormat,
 ) {
     for action in actions {
@@ -266,6 +291,18 @@ async fn dispatch_actions(
                     let _ = tx.send(NostrOutbound { recipient, content }).await;
                 } else {
                     log_event(log_fmt, "warn", "route_target_disabled", "nostr disabled");
+                }
+            }
+            OutboundAction::KithMootSay { channel, text } => {
+                if let Some(tx) = km_tx {
+                    let _ = tx.send(KithMootOutbound { channel, text }).await;
+                } else {
+                    log_event(
+                        log_fmt,
+                        "warn",
+                        "route_target_disabled",
+                        "kithmoot disabled",
+                    );
                 }
             }
         }

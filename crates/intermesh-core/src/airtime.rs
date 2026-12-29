@@ -55,6 +55,14 @@ pub struct AirtimeBucket {
 }
 
 /// Clock-rollback-safe rolling airtime ledger.
+///
+/// ```
+/// use intermesh_core::{AirtimeLedger, DEFAULT_CAP_MS_PER_HOUR};
+///
+/// let mut ledger = AirtimeLedger::default();
+/// assert!(ledger.reserve(1_000_000, 1_200, DEFAULT_CAP_MS_PER_HOUR));
+/// assert_eq!(ledger.used_ms(1_001_000), 1_200);
+/// ```
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AirtimeLedger {

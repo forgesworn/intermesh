@@ -5,13 +5,18 @@ use std::path::Path;
 use intermesh_core::model::hex_encode;
 
 use crate::config::Config;
-use crate::connectors::{meshcore, meshtastic, nostr, now_secs};
+use crate::connectors::{kithmoot, meshcore, meshtastic, nostr, now_secs};
 use crate::state::StateStore;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct CheckReport {
     pub ok: bool,
     pub lines: Vec<String>,
+    pub warnings: Vec<String>,
+    pub meshtastic: Option<meshtastic::MeshtasticProbe>,
+    pub meshcore: Option<meshcore::MeshcoreProbe>,
+    pub nostr: Option<nostr::NostrProbe>,
+    pub kithmoot: Option<kithmoot::KithMootProbe>,
 }
 
 impl CheckReport {
@@ -24,8 +29,18 @@ impl CheckReport {
 
 /// Validates config, state permissions, serial device access, radio handshakes, and Nostr relays.
 pub async fn run_check(config_path: &Path) -> CheckReport {
+    run_check_with_options(config_path, false).await
+}
+
+/// Validates config and connected transports with optional verbose peer roster output.
+pub async fn run_check_with_options(config_path: &Path, verbose: bool) -> CheckReport {
     let mut ok = true;
     let mut lines = Vec::new();
+    let mut warnings = Vec::new();
+    let mut mt_probe = None;
+    let mut mc_probe = None;
+    let mut nostr_probe = None;
+    let mut km_probe = None;
 
     let cfg = match Config::load_file(config_path) {
         Ok(cfg) => {
@@ -34,7 +49,15 @@ pub async fn run_check(config_path: &Path) -> CheckReport {
         }
         Err(err) => {
             lines.push(format!("[FAIL] config: {err}"));
-            return CheckReport { ok: false, lines };
+            return CheckReport {
+                ok: false,
+                lines,
+                warnings,
+                meshtastic: None,
+                meshcore: None,
+                nostr: None,
+                kithmoot: None,
+            };
         }
     };
 
@@ -54,37 +77,41 @@ pub async fn run_check(config_path: &Path) -> CheckReport {
     }
 
     if let Some(mt) = &cfg.meshtastic {
-        if let Some(serial) = &mt.serial {
+        let probe_res = if let Some(serial) = &mt.serial {
             if !Path::new(serial).exists() {
-                ok = false;
-                lines.push(format!(
-                    "[FAIL] meshtastic: serial device '{serial}' not found ({})",
+                Err(format!(
+                    "serial device '{serial}' not found ({})",
                     serial_hint()
-                ));
+                ))
             } else {
-                match meshtastic::probe(mt).await {
-                    Ok(info) => lines.push(format!(
-                        "[PASS] meshtastic: node !{:08x} fw={}",
-                        info.my_node_num,
-                        info.firmware_version.as_deref().unwrap_or("unknown")
-                    )),
-                    Err(err) => {
-                        ok = false;
-                        lines.push(format!("[FAIL] meshtastic: {err} ({})", serial_hint()));
-                    }
-                }
+                meshtastic::probe(mt)
+                    .await
+                    .map_err(|err| format!("{err} ({})", serial_hint()))
             }
         } else {
-            match meshtastic::probe(mt).await {
-                Ok(info) => lines.push(format!(
-                    "[PASS] meshtastic: node !{:08x} fw={}",
-                    info.my_node_num,
-                    info.firmware_version.as_deref().unwrap_or("unknown")
-                )),
-                Err(err) => {
-                    ok = false;
-                    lines.push(format!("[FAIL] meshtastic: {err}"));
+            meshtastic::probe(mt).await
+        };
+        match probe_res {
+            Ok(info) => {
+                lines.push(format!(
+                    "[PASS] meshtastic: node {} fw={} nodes={}",
+                    info.node_id,
+                    info.firmware_version.as_deref().unwrap_or("unknown"),
+                    info.nodes.len()
+                ));
+                if verbose {
+                    for node in &info.nodes {
+                        lines.push(format!(
+                            "[INFO] meshtastic node: {} short='{}' long='{}'",
+                            node.node_id, node.short_name, node.long_name
+                        ));
+                    }
                 }
+                mt_probe = Some(info);
+            }
+            Err(err) => {
+                ok = false;
+                lines.push(format!("[FAIL] meshtastic: {err}"));
             }
         }
     }
@@ -119,6 +146,16 @@ pub async fn run_check(config_path: &Path) -> CheckReport {
                         }
                     }
                 }
+                let (_, _) = warn_missing_meshcore_contacts(&cfg, &info, &mut lines, &mut warnings);
+                if verbose {
+                    for contact in &info.contacts {
+                        lines.push(format!(
+                            "[INFO] meshcore contact: prefix={} name='{}'",
+                            contact.pubkey_prefix, contact.name
+                        ));
+                    }
+                }
+                mc_probe = Some(info);
             }
             Err(err) => {
                 ok = false;
@@ -130,11 +167,15 @@ pub async fn run_check(config_path: &Path) -> CheckReport {
     if let Some(ncfg) = &cfg.nostr {
         let _ = now_secs();
         match nostr::probe(ncfg).await {
-            Ok(info) => lines.push(format!(
-                "[PASS] nostr: identity={} relays_ok={}",
-                info.npub,
-                info.relays_ok.len()
-            )),
+            Ok(info) => {
+                lines.push(format!(
+                    "[PASS] nostr: identity={} relays_ok={} nip42_auth={}",
+                    info.npub,
+                    info.relays_ok.len(),
+                    info.nip42_authed_relays.len()
+                ));
+                nostr_probe = Some(info);
+            }
             Err(err) => {
                 ok = false;
                 lines.push(format!("[FAIL] nostr: {err}"));
@@ -142,20 +183,84 @@ pub async fn run_check(config_path: &Path) -> CheckReport {
         }
     }
 
-    CheckReport { ok, lines }
+    if let Some(km) = &cfg.kithmoot {
+        match kithmoot::probe(km) {
+            Ok(info) => {
+                lines.push(format!(
+                    "[PASS] kithmoot: command='{}' link_configured={}",
+                    info.command, info.link_configured
+                ));
+                km_probe = Some(info);
+            }
+            Err(err) => {
+                ok = false;
+                lines.push(format!("[FAIL] kithmoot: {err}"));
+            }
+        }
+    }
+
+    CheckReport {
+        ok,
+        lines,
+        warnings,
+        meshtastic: mt_probe,
+        meshcore: mc_probe,
+        nostr: nostr_probe,
+        kithmoot: km_probe,
+    }
+}
+
+fn warn_missing_meshcore_contacts(
+    cfg: &Config,
+    info: &meshcore::MeshcoreProbe,
+    lines: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> (usize, usize) {
+    let mut checked = 0usize;
+    let mut missing = 0usize;
+    if let Ok((direct, _)) = cfg.build_routes() {
+        for route in direct {
+            let prefix = if let Some(p) = route.meshcore_prefix {
+                hex_encode(&p)
+            } else if let Some(full) = route.meshcore_pubkey {
+                hex_encode(&full[..6])
+            } else {
+                continue;
+            };
+            checked += 1;
+            if !info.contacts.iter().any(|c| c.pubkey_prefix == prefix) {
+                missing += 1;
+                let msg = format!(
+                    "meshcore: direct route '{}' prefix {prefix} not found in companion contact list (outbound DMs require peer contact first)",
+                    route.name
+                );
+                lines.push(format!("[WARN] {msg}"));
+                warnings.push(msg);
+            }
+        }
+    }
+    (checked, missing)
 }
 
 fn format_meshcore_probe(info: &meshcore::MeshcoreProbe) -> String {
     let max_ch = info
         .max_channels
         .map_or_else(|| "unknown".into(), |v| v.to_string());
+    let model = info.model.as_deref().unwrap_or("unknown");
+    let freq_mhz = f64::from(info.freq_khz) / 1000.0;
+    let bw_khz = f64::from(info.bw_hz) / 1000.0;
     format!(
-        "[PASS] meshcore: name='{}' prefix={} fw={:?} ver={} max_channels={max_ch} contacts={}",
+        "[PASS] meshcore: name='{}' prefix={} model='{}' fw={:?} ver={} rf={freq_mhz:.3}MHz/bw={bw_khz:.1}kHz/sf{}/cr{} tx={}/{} max_channels={max_ch} contacts={}",
         info.name,
-        hex_encode(&info.pubkey[..6]),
+        info.prefix_hex,
+        model,
         info.fw_ver,
         info.version.as_deref().unwrap_or("unknown"),
-        info.contacts
+        info.sf,
+        info.cr,
+        info.tx_power,
+        info.max_tx_power,
+        info.contacts.len()
     )
 }
 

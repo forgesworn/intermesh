@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use intermesh::check::run_check;
+use intermesh::check::run_check_with_options;
+use intermesh::cli_ops::{cmd_init, cmd_ports, cmd_probe, cmd_status};
 use intermesh::config::{check_owner_only_file, Config};
 use intermesh::daemon;
 use intermesh_core::wire::nostr::encode_npub;
@@ -15,6 +16,7 @@ use intermesh_nostr::identity::{
     create_full_proof, encode_nsec, generate_secret, pubkey_from_secret, to_nip78_unsigned_event,
     NsecTreeRoot,
 };
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 fn print_help() {
@@ -22,9 +24,13 @@ fn print_help() {
         "intermesh {} — Meshtastic, MeshCore, and Nostr bridge\n\n\
          Usage:\n  \
            intermesh run --config <config.toml>\n  \
-           intermesh check --config <config.toml>\n  \
-           intermesh keygen [--out <file>] [--print-nsec]\n  \
-           intermesh derive --persona <name> [--index <n>] (--nsec-file <file> | --nsec-env <VAR>) [--out <file>] [--print-proof]\n  \
+           intermesh check --config <config.toml> [--verbose] [--json]\n  \
+           intermesh status --config <config.toml> [--json]\n  \
+           intermesh ports [--json]\n  \
+           intermesh probe (--meshtastic <serial|host> | --meshcore <serial|host>) [--json]\n  \
+           intermesh init --mode <local|solo-mt|solo-mc|cross-country> --out <path> [--mt-serial <p> | --mt-host <h>] [--mc-serial <p> | --mc-host <h>] [--relay <url>] [--nsec-file <p>] [--force]\n  \
+           intermesh keygen [--out <file>] [--print-nsec] [--json]\n  \
+           intermesh derive --persona <name> [--index <n>] (--nsec-file <file> | --nsec-env <VAR>) [--out <file>] [--print-proof] [--json]\n  \
            intermesh --version\n  \
            intermesh --help",
         env!("CARGO_PKG_VERSION")
@@ -51,6 +57,10 @@ async fn main() -> ExitCode {
         "run" => cmd_run(&args[1..]).await,
         "--config" | "-c" => cmd_run(&args).await,
         "check" => cmd_check(&args[1..]).await,
+        "status" => cmd_status(&args[1..]),
+        "ports" => cmd_ports(&args[1..]),
+        "probe" => cmd_probe(&args[1..]).await,
+        "init" => cmd_init(&args[1..]),
         "keygen" => cmd_keygen(&args[1..]),
         "derive" => cmd_derive(&args[1..]),
         other => {
@@ -106,7 +116,7 @@ async fn cmd_run(args: &[String]) -> ExitCode {
         eprintln!("intermesh active (local mesh mode)");
     }
 
-    if let Err(e) = tokio::signal::ctrl_c().await {
+    if let Err(e) = wait_for_shutdown_signal().await {
         eprintln!("signal wait error: {e}");
     }
     if let Err(e) = handle.shutdown().await {
@@ -116,16 +126,64 @@ async fn cmd_run(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => res,
+        _ = term.recv() => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
+}
+
 async fn cmd_check(args: &[String]) -> ExitCode {
-    let path = match parse_config_arg(args) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(2);
+    let mut config_path: Option<PathBuf> = None;
+    let mut verbose = false;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" | "-c" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing path after --config");
+                    return ExitCode::from(2);
+                };
+                config_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--verbose" | "-v" => {
+                verbose = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("unknown option '{other}' for 'check'");
+                return ExitCode::from(2);
+            }
         }
+    }
+
+    let Some(path) = config_path else {
+        eprintln!("error: expected --config <path>");
+        return ExitCode::from(2);
     };
-    let report = run_check(&path).await;
-    report.print();
+    let report = run_check_with_options(&path, verbose).await;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+    } else {
+        report.print();
+    }
     if report.ok {
         ExitCode::SUCCESS
     } else {
@@ -133,9 +191,19 @@ async fn cmd_check(args: &[String]) -> ExitCode {
     }
 }
 
+#[derive(Serialize)]
+struct KeygenJson<'a> {
+    npub: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nsec: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    out_file: Option<String>,
+}
+
 fn cmd_keygen(args: &[String]) -> ExitCode {
     let mut out_path: Option<PathBuf> = None;
     let mut print_nsec = false;
+    let mut json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -149,6 +217,10 @@ fn cmd_keygen(args: &[String]) -> ExitCode {
             }
             "--print-nsec" => {
                 print_nsec = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
                 i += 1;
             }
             other => {
@@ -174,13 +246,36 @@ fn cmd_keygen(args: &[String]) -> ExitCode {
             eprintln!("failed to write '{}': {e}", path.display());
             return ExitCode::from(1);
         }
-        println!("wrote owner-only nsec file: {}", path.display());
+        if !json {
+            println!("wrote owner-only nsec file: {}", path.display());
+        }
     }
-    println!("npub: {npub}");
-    if print_nsec || out_path.is_none() {
-        println!("nsec: {}", *nsec);
+    if json {
+        let out = KeygenJson {
+            npub: &npub,
+            nsec: (print_nsec || out_path.is_none()).then_some(&*nsec),
+            out_file: out_path.as_ref().map(|p| p.display().to_string()),
+        };
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!("npub: {npub}");
+        if print_nsec || out_path.is_none() {
+            println!("nsec: {}", *nsec);
+        }
     }
     ExitCode::SUCCESS
+}
+
+#[derive(Serialize)]
+struct DeriveJson<'a> {
+    master_npub: &'a str,
+    persona: &'a str,
+    index: u32,
+    child_npub: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    out_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nip78_proof_event: Option<serde_json::Value>,
 }
 
 fn cmd_derive(args: &[String]) -> ExitCode {
@@ -190,6 +285,7 @@ fn cmd_derive(args: &[String]) -> ExitCode {
     let mut nsec_env: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut print_proof = false;
+    let mut json = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -242,6 +338,10 @@ fn cmd_derive(args: &[String]) -> ExitCode {
             }
             "--print-proof" => {
                 print_proof = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
                 i += 1;
             }
             other => {
@@ -304,14 +404,12 @@ fn cmd_derive(args: &[String]) -> ExitCode {
             eprintln!("failed to write '{}': {e}", path.display());
             return ExitCode::from(1);
         }
-        println!("wrote derived persona nsec: {}", path.display());
+        if !json {
+            println!("wrote derived persona nsec: {}", path.display());
+        }
     }
 
-    println!("master_npub: {}", root.master_npub());
-    println!("persona: {} (index {})", persona_name, child.index);
-    println!("child_npub: {}", child.npub);
-
-    if print_proof {
+    let proof_value = if print_proof {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -342,10 +440,28 @@ fn cmd_derive(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        println!(
-            "nip78_proof_event: {}",
-            serde_json::to_string(&signed).unwrap_or_default()
-        );
+        Some(serde_json::to_value(&signed).unwrap_or_default())
+    } else {
+        None
+    };
+
+    if json {
+        let out = DeriveJson {
+            master_npub: root.master_npub(),
+            persona: &persona_name,
+            index: child.index,
+            child_npub: &child.npub,
+            out_file: out_path.as_ref().map(|p| p.display().to_string()),
+            nip78_proof_event: proof_value,
+        };
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        println!("master_npub: {}", root.master_npub());
+        println!("persona: {} (index {})", persona_name, child.index);
+        println!("child_npub: {}", child.npub);
+        if let Some(val) = proof_value {
+            println!("nip78_proof_event: {val}");
+        }
     }
 
     ExitCode::SUCCESS

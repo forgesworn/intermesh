@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod kithmoot;
 pub mod meshcore;
 pub mod meshtastic;
 pub mod nostr;

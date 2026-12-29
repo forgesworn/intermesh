@@ -39,8 +39,11 @@ pub const RESP_NO_MORE_MESSAGES: u8 = 0x0A;
 pub const RESP_DEVICE_INFO: u8 = 0x0D;
 pub const RESP_CONTACT_MSG_V3: u8 = 0x10;
 pub const RESP_CHANNEL_MSG_V3: u8 = 0x11;
+pub const PUSH_ADVERT: u8 = 0x80;
 pub const PUSH_SEND_CONFIRMED: u8 = 0x82;
 pub const PUSH_MSG_WAITING: u8 = 0x83;
+pub const PUSH_NEW_ADVERT: u8 = 0x8A;
+pub const PUSH_CONTACT_DELETED: u8 = 0x8F;
 
 /// Wraps a companion command payload in `<` + little-endian `u16` length.
 pub fn frame(data: &[u8]) -> Result<Vec<u8>, Error> {
@@ -301,6 +304,9 @@ pub enum Response {
         trip_time_ms: u32,
     },
     MsgWaiting,
+    Advert([u8; 32]),
+    NewAdvert(Contact),
+    ContactDeleted([u8; 32]),
     Other {
         code: u8,
         payload: Vec<u8>,
@@ -368,6 +374,25 @@ pub fn parse_response(frame: &[u8]) -> Result<Response, Error> {
             })
         }
         PUSH_MSG_WAITING => Ok(Response::MsgWaiting),
+        PUSH_ADVERT => {
+            if frame.len() < 33 {
+                return Err(Error::MalformedFrame("truncated PUSH_ADVERT"));
+            }
+            let pubkey: [u8; 32] = frame[1..33]
+                .try_into()
+                .map_err(|_| Error::MalformedFrame("advert pubkey slice"))?;
+            Ok(Response::Advert(pubkey))
+        }
+        PUSH_NEW_ADVERT => Ok(Response::NewAdvert(parse_contact(frame)?)),
+        PUSH_CONTACT_DELETED => {
+            if frame.len() < 33 {
+                return Err(Error::MalformedFrame("truncated PUSH_CONTACT_DELETED"));
+            }
+            let pubkey: [u8; 32] = frame[1..33]
+                .try_into()
+                .map_err(|_| Error::MalformedFrame("deleted contact pubkey slice"))?;
+            Ok(Response::ContactDeleted(pubkey))
+        }
         other => Ok(Response::Other {
             code: other,
             payload: frame[1..].to_vec(),

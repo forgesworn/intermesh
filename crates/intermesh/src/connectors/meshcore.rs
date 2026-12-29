@@ -23,6 +23,7 @@ use crate::stream;
 const SERIAL_BOOT_DELAY: Duration = Duration::from_secs(2);
 const REPLY_WAIT: Duration = Duration::from_secs(5);
 const SYNC_EVERY: Duration = Duration::from_secs(10);
+const CONTACTS_REFRESH_EVERY: Duration = Duration::from_secs(300);
 const FULL_BACKOFF: Duration = Duration::from_secs(1);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const ERR_TABLE_FULL: u8 = 0x03;
@@ -39,14 +40,31 @@ pub enum MeshcoreOutbound {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MeshcoreContactInfo {
+    pub name: String,
+    pub pubkey_prefix: String,
+    pub pubkey: String,
+    pub last_advert_timestamp: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct MeshcoreProbe {
     pub name: String,
     pub pubkey: [u8; 32],
+    pub pubkey_hex: String,
+    pub prefix_hex: String,
     pub fw_ver: Option<u8>,
     pub version: Option<String>,
+    pub model: Option<String>,
     pub max_channels: Option<u8>,
-    pub contacts: usize,
+    pub freq_khz: u32,
+    pub bw_hz: u32,
+    pub sf: u8,
+    pub cr: u8,
+    pub tx_power: u8,
+    pub max_tx_power: u8,
+    pub contacts: Vec<MeshcoreContactInfo>,
 }
 
 /// Runs a single handshake against the MeshCore companion to verify connectivity.
@@ -80,9 +98,9 @@ pub async fn probe(cfg: &MeshcoreConfig) -> Result<MeshcoreProbe, String> {
         |r| matches!(r, Response::DeviceInfo(_)),
     )
     .await?;
-    let (fw_ver, version, max_channels) = match dev {
-        Response::DeviceInfo(d) => (Some(d.fw_ver), d.version, d.max_channels),
-        _ => (None, None, None),
+    let (fw_ver, version, model, max_channels) = match dev {
+        Response::DeviceInfo(d) => (Some(d.fw_ver), d.version, d.model, d.max_channels),
+        _ => (None, None, None, None),
     };
 
     // 2. App start -> SelfInfo
@@ -110,7 +128,7 @@ pub async fn probe(cfg: &MeshcoreConfig) -> Result<MeshcoreProbe, String> {
     if !writer.write(gc).await {
         return Err("failed to send CMD_GET_CONTACTS to MeshCore".into());
     }
-    let mut contacts = 0usize;
+    let mut contacts = Vec::new();
     let deadline = Instant::now() + PROBE_TIMEOUT;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -126,19 +144,39 @@ pub async fn probe(cfg: &MeshcoreConfig) -> Result<MeshcoreProbe, String> {
         )
         .await?;
         match resp {
-            Response::Contact(_) => contacts += 1,
+            Response::Contact(c) => {
+                let pubkey_hex = intermesh_core::model::hex_encode(&c.pubkey);
+                let pubkey_prefix = intermesh_core::model::hex_encode(&c.pubkey[..6]);
+                contacts.push(MeshcoreContactInfo {
+                    name: c.name,
+                    pubkey_prefix,
+                    pubkey: pubkey_hex,
+                    last_advert_timestamp: c.last_advert_timestamp,
+                });
+            }
             Response::EndOfContacts { .. } => break,
             Response::ContactsStart { .. } => {}
             _ => {}
         }
     }
 
+    let pubkey_hex = intermesh_core::model::hex_encode(&self_info.pubkey);
+    let prefix_hex = intermesh_core::model::hex_encode(&self_info.pubkey[..6]);
     Ok(MeshcoreProbe {
         name: self_info.name,
         pubkey: self_info.pubkey,
+        pubkey_hex,
+        prefix_hex,
         fw_ver,
         version,
+        model,
         max_channels,
+        freq_khz: self_info.freq_khz,
+        bw_hz: self_info.bw_hz,
+        sf: self_info.sf,
+        cr: self_info.cr,
+        tx_power: self_info.tx_power,
+        max_tx_power: self_info.max_tx_power,
         contacts,
     })
 }
@@ -286,6 +324,7 @@ async fn run_session(
     let mut need_contacts = false;
     let mut next_send = Instant::now();
     let mut next_sync = Instant::now() + SYNC_EVERY;
+    let mut next_contacts = Instant::now() + CONTACTS_REFRESH_EVERY;
     let gap = Duration::from_millis(cfg.send_gap_ms);
     let mut shutdown = shutdown_rx.clone();
 
@@ -440,6 +479,10 @@ async fn run_session(
                     need_sync = true;
                     next_sync = Instant::now() + SYNC_EVERY;
                 }
+                if Instant::now() >= next_contacts {
+                    need_contacts = true;
+                    next_contacts = Instant::now() + CONTACTS_REFRESH_EVERY;
+                }
             }
             got = reader.next(&mut buf) => {
                 let Some(bytes) = got else { return };
@@ -456,6 +499,36 @@ async fn run_session(
                                 "info",
                                 "meshcore_send_confirmed",
                                 &format!("tag={ack_tag:#010x} trip_ms={trip_time_ms}"),
+                            );
+                            continue;
+                        }
+                        Response::NewAdvert(c) => {
+                            let mut prefix = [0u8; 6];
+                            prefix.copy_from_slice(&c.pubkey[..6]);
+                            contacts.insert(prefix, c.pubkey);
+                            log_event(
+                                log_fmt,
+                                "info",
+                                "meshcore_new_advert",
+                                &format!("name={} prefix={}", c.name, intermesh_core::model::hex_encode(&prefix)),
+                            );
+                            continue;
+                        }
+                        Response::Advert(pubkey) => {
+                            let mut prefix = [0u8; 6];
+                            prefix.copy_from_slice(&pubkey[..6]);
+                            contacts.insert(prefix, pubkey);
+                            continue;
+                        }
+                        Response::ContactDeleted(pubkey) => {
+                            let mut prefix = [0u8; 6];
+                            prefix.copy_from_slice(&pubkey[..6]);
+                            contacts.remove(&prefix);
+                            log_event(
+                                log_fmt,
+                                "info",
+                                "meshcore_contact_deleted",
+                                &format!("prefix={}", intermesh_core::model::hex_encode(&prefix)),
                             );
                             continue;
                         }

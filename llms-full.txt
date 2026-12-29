@@ -4,7 +4,7 @@
 
 Repository: https://github.com/forgesworn/intermesh
 Primary mirror: Forge -> GitHub (`forgesworn/intermesh`)
-Crate version: `0.1.1` | Rust MSRV: `1.94` | Licence: `MIT`
+Crate version: `0.2.0` | Rust MSRV: `1.94` | Licence: `MIT`
 
 ---
 
@@ -20,7 +20,7 @@ Crate version: `0.1.1` | Rust MSRV: `1.94` | Licence: `MIT`
 
 **Do not use `intermesh` when:**
 - Expecting one physical LoRa radio to speak both Meshtastic and MeshCore simultaneously (they use different frequencies, bandwidths, spreading factors, and wire framing; two radios are required on a local MT <-> MC host).
-- Expecting MQTT brokering, telemetry/GPS forwarding, AI extensions, or offline LoRa Nostr event sync (out of scope in `0.1.x`).
+- Expecting MQTT brokering, telemetry/GPS forwarding, AI extensions, or offline LoRa Nostr event sync (out of scope in `0.2.x`).
 - Running serial connections natively on Windows (`crates/intermesh/src/stream.rs` serial opening requires Unix `termios`; TCP `host = "..."` works cross-platform).
 
 ---
@@ -40,15 +40,19 @@ Binary name: `intermesh`
 ```text
 intermesh run --config <config.toml>
 intermesh --config <config.toml>      # shorthand for run
-intermesh check --config <config.toml>
-intermesh keygen [--out <file>] [--print-nsec]
-intermesh derive --persona <name> [--index <n>] (--nsec-file <file> | --nsec-env <VAR>) [--out <file>] [--print-proof]
+intermesh check --config <config.toml> [--verbose] [--json]
+intermesh status --config <config.toml> [--json]
+intermesh ports [--json]
+intermesh probe (--meshtastic <serial|host> | --meshcore <serial|host>) [--json]
+intermesh init --mode <local|solo-mt|solo-mc|cross-country> --out <path> [--mt-serial <p> | --mt-host <h>] [--mc-serial <p> | --mc-host <h>] [--relay <url>] [--nsec-file <p>] [--force]
+intermesh keygen [--out <file>] [--print-nsec] [--json]
+intermesh derive --persona <name> [--index <n>] (--nsec-file <file> | --nsec-env <VAR>) [--out <file>] [--print-proof] [--json]
 intermesh --version | -V
 intermesh --help | -h
 ```
 
 **Exit codes:**
-- `0`: success (`check` passed all enabled checks, `run` exited cleanly on Ctrl-C/SIGINT, or `keygen`/`derive` succeeded).
+- `0`: success (`check` passed all enabled checks, `run` exited cleanly on `SIGINT`/`SIGTERM`, or operator command succeeded).
 - `1`: validation failure, file permission error, serial/TCP/relay failure in `check`, or runtime startup/shutdown error.
 - `2`: unknown command or malformed CLI arguments.
 
@@ -113,6 +117,7 @@ Must set **exactly one** of `nsec_file` or `nsec_env`. `relays` must be non-empt
 | `nsec_file` | `Option<PathBuf>` | `None` | Regular file with `mode & 0o077 == 0` (`0600`) |
 | `relays` | `Vec<String>` | `[]` | Each URL validated (`wss://` required unless `allow_insecure_ws = true` permits `ws://`) |
 | `allow_insecure_ws` | `bool` | `false` | Permits plain `ws://` URLs in `relays` and NIP-65 discovery |
+| `allow_nip42_auth` | `bool` | `false` | Respond to relay NIP-42 `AUTH` (`kind:22242`); enable only for private/trusted relays such as Wok |
 | `derive_persona` | `Option<String>` | `None` | If `Some(p)`, derives persona `(p, index=0)` from the provided `nsec` at startup |
 | `publish_linkage_proof` | `bool` | `false` | Requires `derive_persona` to be set; publishes kind `30078` full proof on startup |
 | `use_nip65` | `bool` | `true` | Fetches kind `10002` read relays for routed `nostr_npub` targets |
@@ -146,6 +151,29 @@ Bridges group channels between `[meshtastic]` and `[meshcore]` (both sections mu
 | `meshcore_channel` | `u8` | required | MeshCore channel slot (`0 .. max_channels - 1` checked at preflight) |
 | `direction` | `"both" \| "mt_to_mc" \| "mc_to_mt"` | `"both"` | Unidirectional filter when needed |
 | `prefix` | `Option<String>` | `"[<name>] "` | Prepended before chunking |
+
+### `[kithmoot]` (optional block)
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `command` | `Vec<String>` | `[]` | Non-empty executable + arguments (for example `["node", "bin/kithmoot-agent.mjs", "join", "--brain", "stdio", ...]`) |
+| `link_env` | `Option<String>` | `None` | Env var name exported as `KITHMOOT_LINK` |
+| `link_file` | `Option<PathBuf>` | `None` | Owner-only (`0600`) file injected as `KITHMOOT_LINK` (`~/` expands against `HOME`) |
+| `workdir` | `Option<PathBuf>` | `None` | Optional working directory (`~/` expands against `HOME`) |
+| `send_gap_ms` | `u64` | `500` | Pacing interval between `{"op":"say"}` lines |
+
+### `[[kithmoot_routes]]`
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `name` | `String` | required | Non-empty label |
+| `room_channel` | `String` | `"chat"` | `"chat"` or custom KithMoot channel name (`agents`, etc.) |
+| `meshtastic_channel` | `Option<u32>` | `None` | Requires `[meshtastic]` |
+| `meshtastic_node` | `Option<String>` | `None` | Requires `[meshtastic]` |
+| `meshcore_channel` | `Option<u8>` | `None` | Requires `[meshcore]` |
+| `meshcore_pubkey` | `Option<String>` | `None` | Requires `[meshcore]` |
+| `direction` | `"both" \| "to_kithmoot" \| "from_kithmoot"` | `"both"` | Traffic filter |
+| `prefix` | `Option<String>` | `"[<name>] "` | Prepended on bridge |
 
 ---
 
@@ -312,14 +340,14 @@ Writes go to `<name>.tmp.<pid>` with Unix mode `0o600`, call `sync_all()`, and a
 ## 7. Public Rust API Surface
 
 ### `intermesh-core`
-- Types: `Network`, `CanonicalId`, `ChannelKey`, `DirectMessage`, `TextMessage`, `Message`, `Direction`, `DirectRoute`, `ChannelRoute`, `OutboundAction`, `DropReason`, `RouteDecision`, `Router`, `DedupCache`, `DedupEntry`, `DedupSnapshot`, `AirtimeBucket`, `AirtimeLedger`, `RateLimiter`, `Error`, `WINDOW_MS`, `DEFAULT_CAP_MS_PER_HOUR`.
+- Types: `Network` (incl. `KithMoot`), `CanonicalId`, `ChannelKey`, `DirectMessage`, `TextMessage`, `Message`, `Direction`, `KithMootDirection`, `DirectRoute`, `ChannelRoute`, `KithMootRoute`, `OutboundAction`, `DropReason`, `RouteDecision`, `Router`, `DedupCache`, `DedupEntry`, `DedupSnapshot`, `AirtimeBucket`, `AirtimeLedger`, `RateLimiter`, `Error`, `WINDOW_MS`, `DEFAULT_CAP_MS_PER_HOUR`.
 - Submodules: `model`, `wire::{meshtastic, meshcore, nostr}`, `translate::{meshtastic, meshcore, nostr}`, `chunk`, `dedup`, `airtime`, `router`, `error`.
 
 ### `intermesh-nostr`
-- Types & functions: `NostrError`, `NostrEvent`, `NsecTreeRoot`, `DerivedIdentity`, `LinkageProof`, `UnsignedNip78Event`, `KIND_RUMOR_DM`, `KIND_SEAL`, `KIND_GIFT_WRAP`, `KIND_NIP65_RELAYS`, `KIND_NIP78_APP_DATA`, `compute_event_id`, `sign_event`, `verify_event`, `parse_nip65_relays`, `generate_secret`, `pubkey_from_secret`, `encode_nsec`, `decode_nsec`, `create_full_proof`, `create_blind_proof`, `verify_proof`, `to_nip78_unsigned_event`, `from_nip78_event`, `nip44_encrypt`, `nip44_decrypt`, `nip44_encrypt_random`, `gift_wrap`, `gift_wrap_with_params`, `unwrap_gift_wrap`.
+- Types & functions: `NostrError`, `NostrEvent`, `NsecTreeRoot`, `DerivedIdentity`, `LinkageProof`, `UnsignedNip78Event`, `KIND_RUMOR_DM`, `KIND_SEAL`, `KIND_GIFT_WRAP`, `KIND_NIP65_RELAYS`, `KIND_AUTH`, `KIND_NIP78_APP_DATA`, `build_nip42_auth_event`, `compute_event_id`, `sign_event`, `verify_event`, `parse_nip65_relays`, `generate_secret`, `pubkey_from_secret`, `encode_nsec`, `decode_nsec`, `create_full_proof`, `create_blind_proof`, `verify_proof`, `to_nip78_unsigned_event`, `from_nip78_event`, `nip44_encrypt`, `nip44_decrypt`, `nip44_encrypt_random`, `gift_wrap`, `gift_wrap_with_params`, `unwrap_gift_wrap`.
 
 ### `intermesh`
-- Modules: `config::{Config, BridgeConfig, MeshtasticConfig, MeshcoreConfig, NostrConfig, DirectRouteConfig, ChannelRouteConfig, ChannelRoute, LogFormat, LoadedNostrIdentity, load_nostr_identity, check_owner_only_file}`, `check::{run_check, CheckReport}`, `daemon::{start, DaemonHandle}`, `state::{PersistedState, StateStore, STATE_VERSION}`, `stream`, `connectors`.
+- Modules: `config`, `check`, `cli_ops`, `daemon`, `state`, `stream`, `connectors::{kithmoot, meshcore, meshtastic, nostr}`.
 
 ---
 
@@ -329,18 +357,20 @@ Writes go to `<name>.tmp.<pid>` with Unix mode `0o600`, call `sync_all()`, and a
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
+cargo test --doc --locked
+./scripts/check-licences.sh
 ./scripts/check-protocol-pins.sh --strict
 ```
 
 - `protocol-pins.toml` pins `meshcore` (`companion-v1.19.0`, MIT) and `meshtastic` (`v2.8.4`, GPL-3.0 reference-only).
-- CI runs on `ubuntu-latest` and `macos-latest` for every push/PR to `main`, plus weekly `protocol-pins` check.
+- CI runs on `ubuntu-24.04` and `macos-latest` for every push/PR to `main`, plus `.github/workflows/release-binaries.yml` (`workflow_dispatch`) for 4-platform tarballs, `SHA256SUMS.txt`, and build provenance attestations.
 
 ---
 
-## 9. Verification Status & Honest Caveats (`0.1.x`)
+## 9. Verification Status & Honest Caveats (`0.2.0`)
 
-- **Automated workspace tests:** `intermesh-core` vector tests (10), `intermesh-nostr` tests (5), `intermesh` integration E2E tests (fake TCP radios + in-process NIP-01 relay + dynamic `max_channels` + config/tilde tests), and `config` unit tests pass on Linux and macOS CI.
+- **Automated workspace tests:** `intermesh-core` vector tests (11) + robustness fuzz tests (2), `intermesh-nostr` tests (6), `intermesh` E2E + CLI/KithMoot/NIP-42 tests (13) + unit test (1), and doc-tests (4) pass on Linux and macOS CI.
 - **Physical radio bench verified:**
-  - Live 3-radio bidirectional over-the-air `EU_868 LongFast` LoRa DM pass between two Meshtastic Heltec V3 radios (`2.7.26.54e0d8d`) bridged across two Macs over Nostr NIP-17/44.
-  - Live MeshCore `companion-v1.19.0` (`Heltec V4 OLED`, EU/UK Narrow `869.618 / 62.5 / SF8 / CR8`) USB handshake (`TIOCM_DTR`), DM transmit (`packets.tx`), and restart deduplication.
+  - Live **offline single-host Mode 1** RF bridge: `host-a` `!11223344` -> `EU_868 LongFast` LoRa DM -> `host-b` `!55667788` -> `intermesh 0.2.0` -> `host-b` `intermesh-mc` RF TX (`packets_tx` incremented, `status --json` dedup/airtime recorded, `SIGTERM` clean flush).
+  - Live 3-radio bidirectional `EU_868 LongFast` LoRa DM pass across two Macs over Nostr NIP-17/44, plus MeshCore `companion-v1.19.0` USB handshake and restart deduplication.
 - **Pending physical check:** Over-the-air MeshCore peer reception requires a second physical MeshCore radio.

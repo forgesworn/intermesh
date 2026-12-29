@@ -1,0 +1,31 @@
+# Example configuration: bridge a local Meshtastic radio to a private
+# ForgeSworn Wok relay (`forgesworn-node`) using NIP-42 AUTH (kind:22242)
+# and NIP-17 gift-wrapped direct messages.
+#
+# Only enable allow_nip42_auth = true for private relays you trust, because
+# NIP-42 proves this bridge identity to the relay on connect.
+
+[bridge]
+state_file = "~/.local/state/intermesh/state.json"
+max_chunks = 3
+log_format = "json"
+
+[meshtastic]
+serial = "/dev/cu.usbserial-0001"
+hop_limit = 3
+want_ack = true
+ignore_via_mqtt = true
+send_gap_ms = 2500
+airtime_cap_ms_per_hour = 180000
+
+[nostr]
+nsec_file = "~/.config/intermesh/bridge.nsec"
+allow_nip42_auth = true
+use_nip65 = false
+relays = ["wss://wok.example.org"]
+
+[[direct_routes]]
+name = "field-peer"
+meshtastic_node = "!30000003"
+nostr_npub = "npub13sp7q3awvrqpa9p2svm7w8ghudghlnrraekwl7qh8w7j8747vjwskvzy2u"
+prefix = "[Wok] "

@@ -10,7 +10,9 @@ use zeroize::Zeroizing;
 
 use intermesh_core::airtime::DEFAULT_CAP_MS_PER_HOUR;
 use intermesh_core::model::CanonicalId;
-use intermesh_core::router::{ChannelRoute, DirectRoute, Direction};
+use intermesh_core::router::{
+    ChannelRoute, DirectRoute, Direction, KithMootDirection, KithMootRoute,
+};
 use intermesh_core::wire::nostr::{decode_npub, encode_npub};
 use intermesh_nostr::event::{is_allowed_relay_url, sign_event, NostrEvent};
 use intermesh_nostr::identity::{
@@ -24,8 +26,10 @@ pub struct Config {
     pub meshtastic: Option<MeshtasticConfig>,
     pub meshcore: Option<MeshcoreConfig>,
     pub nostr: Option<NostrConfig>,
+    pub kithmoot: Option<KithMootConfig>,
     pub direct_routes: Vec<DirectRouteConfig>,
     pub channel_routes: Vec<ChannelRouteConfig>,
+    pub kithmoot_routes: Vec<KithMootRouteConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -116,6 +120,7 @@ pub struct NostrConfig {
     pub nsec_file: Option<PathBuf>,
     pub relays: Vec<String>,
     pub allow_insecure_ws: bool,
+    pub allow_nip42_auth: bool,
     pub derive_persona: Option<String>,
     pub publish_linkage_proof: bool,
     pub use_nip65: bool,
@@ -130,6 +135,7 @@ impl Default for NostrConfig {
             nsec_file: None,
             relays: Vec::new(),
             allow_insecure_ws: false,
+            allow_nip42_auth: false,
             derive_persona: None,
             publish_linkage_proof: false,
             use_nip65: true,
@@ -137,6 +143,66 @@ impl Default for NostrConfig {
             since_lookback_secs: 300,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KithMootConfig {
+    pub command: Vec<String>,
+    pub link_env: Option<String>,
+    pub link_file: Option<PathBuf>,
+    pub workdir: Option<PathBuf>,
+    pub send_gap_ms: u64,
+}
+
+impl Default for KithMootConfig {
+    fn default() -> Self {
+        Self {
+            command: Vec::new(),
+            link_env: None,
+            link_file: None,
+            workdir: None,
+            send_gap_ms: 500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KithMootDirectionConfig {
+    #[default]
+    Both,
+    ToKithmoot,
+    FromKithmoot,
+}
+
+impl From<KithMootDirectionConfig> for KithMootDirection {
+    fn from(d: KithMootDirectionConfig) -> Self {
+        match d {
+            KithMootDirectionConfig::Both => KithMootDirection::Both,
+            KithMootDirectionConfig::ToKithmoot => KithMootDirection::ToKithMoot,
+            KithMootDirectionConfig::FromKithmoot => KithMootDirection::FromKithMoot,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KithMootRouteConfig {
+    pub name: String,
+    #[serde(default = "default_kithmoot_channel")]
+    pub room_channel: String,
+    pub meshtastic_channel: Option<u32>,
+    pub meshtastic_node: Option<String>,
+    pub meshcore_channel: Option<u8>,
+    pub meshcore_pubkey: Option<String>,
+    #[serde(default)]
+    pub direction: KithMootDirectionConfig,
+    pub prefix: Option<String>,
+}
+
+fn default_kithmoot_channel() -> String {
+    "chat".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -204,6 +270,14 @@ impl Config {
                 *path = expand_tilde(path);
             }
         }
+        if let Some(ref mut km) = self.kithmoot {
+            if let Some(ref mut path) = km.link_file {
+                *path = expand_tilde(path);
+            }
+            if let Some(ref mut path) = km.workdir {
+                *path = expand_tilde(path);
+            }
+        }
     }
 
     pub fn load_file(path: &Path) -> Result<Self, String> {
@@ -213,9 +287,13 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.meshtastic.is_none() && self.meshcore.is_none() && self.nostr.is_none() {
+        if self.meshtastic.is_none()
+            && self.meshcore.is_none()
+            && self.nostr.is_none()
+            && self.kithmoot.is_none()
+        {
             return Err(
-                "at least one transport ([meshtastic], [meshcore], or [nostr]) must be configured"
+                "at least one transport ([meshtastic], [meshcore], [nostr], or [kithmoot]) must be configured"
                     .into(),
             );
         }
@@ -280,13 +358,36 @@ impl Config {
             }
         }
 
-        if self.direct_routes.is_empty() && self.channel_routes.is_empty() {
+        if let Some(km) = &self.kithmoot {
+            if km.command.is_empty() || km.command[0].trim().is_empty() {
+                return Err("kithmoot.command must list an executable and arguments".into());
+            }
+            match (&km.link_env, &km.link_file) {
+                (Some(var), None) if var.trim().is_empty() => {
+                    return Err("kithmoot.link_env must not be empty".into());
+                }
+                (None, Some(path)) => {
+                    check_owner_only_file(path, "kithmoot.link_file")?;
+                }
+                (Some(_), Some(_)) => {
+                    return Err("kithmoot accepts at most one of link_env or link_file".into());
+                }
+                _ => {}
+            }
+        }
+
+        if self.direct_routes.is_empty()
+            && self.channel_routes.is_empty()
+            && self.kithmoot_routes.is_empty()
+        {
             return Err(
-                "at least one [[direct_routes]] or [[channel_routes]] entry is required".into(),
+                "at least one [[direct_routes]], [[channel_routes]], or [[kithmoot_routes]] entry is required"
+                    .into(),
             );
         }
 
         let _ = self.build_routes()?;
+        let _ = self.build_kithmoot_routes()?;
         Ok(())
     }
 
@@ -379,6 +480,89 @@ impl Config {
         }
 
         Ok((direct, channels))
+    }
+
+    pub fn build_kithmoot_routes(&self) -> Result<Vec<KithMootRoute>, String> {
+        let mut out = Vec::with_capacity(self.kithmoot_routes.len());
+        for kr in &self.kithmoot_routes {
+            if kr.name.trim().is_empty() {
+                return Err("kithmoot_routes.name must not be empty".into());
+            }
+            if kr.room_channel.trim().is_empty() {
+                return Err(format!(
+                    "kithmoot route '{}' room_channel must not be empty",
+                    kr.name
+                ));
+            }
+            if self.kithmoot.is_none() {
+                return Err(format!(
+                    "kithmoot route '{}' requires [kithmoot] section",
+                    kr.name
+                ));
+            }
+            if kr.meshtastic_channel.is_some() && self.meshtastic.is_none() {
+                return Err(format!(
+                    "kithmoot route '{}' names meshtastic_channel without [meshtastic]",
+                    kr.name
+                ));
+            }
+            let mt_node = match &kr.meshtastic_node {
+                Some(raw) => {
+                    if self.meshtastic.is_none() {
+                        return Err(format!(
+                            "kithmoot route '{}' names meshtastic_node without [meshtastic]",
+                            kr.name
+                        ));
+                    }
+                    Some(parse_meshtastic_node(raw)?)
+                }
+                None => None,
+            };
+            if kr.meshcore_channel.is_some() && self.meshcore.is_none() {
+                return Err(format!(
+                    "kithmoot route '{}' names meshcore_channel without [meshcore]",
+                    kr.name
+                ));
+            }
+            let mc_prefix = match &kr.meshcore_pubkey {
+                Some(raw) => {
+                    if self.meshcore.is_none() {
+                        return Err(format!(
+                            "kithmoot route '{}' names meshcore_pubkey without [meshcore]",
+                            kr.name
+                        ));
+                    }
+                    let (_, prefix) = parse_meshcore_key(raw)?;
+                    prefix
+                }
+                None => None,
+            };
+            if kr.meshtastic_channel.is_none()
+                && mt_node.is_none()
+                && kr.meshcore_channel.is_none()
+                && mc_prefix.is_none()
+            {
+                return Err(format!(
+                    "kithmoot route '{}' must configure at least one Meshtastic or MeshCore target",
+                    kr.name
+                ));
+            }
+            let prefix = kr
+                .prefix
+                .clone()
+                .unwrap_or_else(|| format!("[{}] ", kr.name));
+            out.push(KithMootRoute {
+                name: kr.name.clone(),
+                room_channel: kr.room_channel.clone(),
+                meshtastic_channel: kr.meshtastic_channel,
+                meshtastic_node: mt_node,
+                meshcore_channel: kr.meshcore_channel,
+                meshcore_prefix: mc_prefix,
+                direction: kr.direction.into(),
+                prefix,
+            });
+        }
+        Ok(out)
     }
 }
 

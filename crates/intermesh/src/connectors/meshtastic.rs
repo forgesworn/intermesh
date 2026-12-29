@@ -31,10 +31,20 @@ pub enum MeshtasticOutbound {
     Channel { channel: u32, text: String },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MeshtasticNodeInfo {
+    pub num: u32,
+    pub node_id: String,
+    pub short_name: String,
+    pub long_name: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct MeshtasticProbe {
     pub my_node_num: u32,
+    pub node_id: String,
     pub firmware_version: Option<String>,
+    pub nodes: Vec<MeshtasticNodeInfo>,
 }
 
 /// Runs a single handshake against the configured Meshtastic radio to verify connectivity.
@@ -60,6 +70,7 @@ pub async fn probe(cfg: &MeshtasticConfig) -> Result<MeshtasticProbe, String> {
     let mut buf = [0u8; 1024];
     let mut my_node_num: Option<u32> = None;
     let mut firmware_version: Option<String> = None;
+    let mut nodes: Vec<MeshtasticNodeInfo> = Vec::new();
     let deadline = Instant::now() + PROBE_TIMEOUT;
 
     while Instant::now() < deadline {
@@ -73,11 +84,37 @@ pub async fn probe(cfg: &MeshtasticConfig) -> Result<MeshtasticProbe, String> {
                             FromRadio::Metadata {
                                 firmware_version: fw,
                             } => firmware_version = Some(fw),
+                            FromRadio::NodeInfo {
+                                num,
+                                id,
+                                long_name,
+                                short_name,
+                            } => {
+                                let node_id = if id.is_empty() {
+                                    format!("!{num:08x}")
+                                } else {
+                                    id
+                                };
+                                if let Some(existing) = nodes.iter_mut().find(|n| n.num == num) {
+                                    existing.node_id = node_id;
+                                    existing.short_name = short_name;
+                                    existing.long_name = long_name;
+                                } else {
+                                    nodes.push(MeshtasticNodeInfo {
+                                        num,
+                                        node_id,
+                                        short_name,
+                                        long_name,
+                                    });
+                                }
+                            }
                             FromRadio::ConfigCompleteId(id) if id == want_id => {
                                 if let Some(num) = my_node_num {
                                     return Ok(MeshtasticProbe {
                                         my_node_num: num,
+                                        node_id: format!("!{num:08x}"),
                                         firmware_version,
+                                        nodes,
                                     });
                                 }
                             }
@@ -94,7 +131,9 @@ pub async fn probe(cfg: &MeshtasticConfig) -> Result<MeshtasticProbe, String> {
     if let Some(num) = my_node_num {
         Ok(MeshtasticProbe {
             my_node_num: num,
+            node_id: format!("!{num:08x}"),
             firmware_version,
+            nodes,
         })
     } else {
         Err("Meshtastic radio did not report MyNodeInfo within 5s".into())

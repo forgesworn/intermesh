@@ -12,7 +12,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use intermesh_core::model::{hex_encode, Message};
 use intermesh_core::translate::nostr::from_nostr_dm;
-use intermesh_nostr::event::{parse_nip65_relays, NostrEvent, KIND_GIFT_WRAP, KIND_NIP65_RELAYS};
+use intermesh_nostr::event::{
+    build_nip42_auth_event, parse_nip65_relays, NostrEvent, KIND_GIFT_WRAP, KIND_NIP65_RELAYS,
+};
 use intermesh_nostr::nip17::{gift_wrap, unwrap_gift_wrap};
 
 use crate::config::{load_nostr_identity, LoadedNostrIdentity, LogFormat, NostrConfig};
@@ -21,6 +23,8 @@ use crate::state::StateStore;
 
 static RUSTLS_INIT: Once = Once::new();
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(45);
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub fn ensure_rustls_ring_provider() {
     RUSTLS_INIT.call_once(|| {
@@ -35,10 +39,11 @@ pub struct NostrOutbound {
     pub content: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct NostrProbe {
     pub npub: String,
     pub relays_ok: Vec<String>,
+    pub nip42_authed_relays: Vec<String>,
 }
 
 /// Validates key material, persona derivation, and WebSocket connectivity to every configured relay.
@@ -46,6 +51,7 @@ pub async fn probe(cfg: &NostrConfig) -> Result<NostrProbe, String> {
     ensure_rustls_ring_provider();
     let ident = load_nostr_identity(cfg, now_secs())?;
     let mut relays_ok = Vec::with_capacity(cfg.relays.len());
+    let mut nip42_authed_relays = Vec::new();
     for url in &cfg.relays {
         let (mut ws, _) = timeout(
             PROBE_TIMEOUT,
@@ -54,12 +60,66 @@ pub async fn probe(cfg: &NostrConfig) -> Result<NostrProbe, String> {
         .await
         .map_err(|_| format!("timed out connecting to relay '{url}'"))?
         .map_err(|e| format!("failed to connect to relay '{url}': {e}"))?;
+
+        if cfg.allow_nip42_auth {
+            let auth_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+            let mut sent_auth_id: Option<String> = None;
+            loop {
+                let left = auth_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match timeout(left, ws.next()).await {
+                    Ok(Some(Ok(WsMessage::Text(text)))) => {
+                        let Ok(arr) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        match arr[0].as_str() {
+                            Some("AUTH") => {
+                                if let Some(challenge) = arr[1].as_str() {
+                                    let auth_ev = build_nip42_auth_event(
+                                        &ident.secret_key,
+                                        url,
+                                        challenge,
+                                        now_secs(),
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    sent_auth_id = Some(auth_ev.id.clone());
+                                    let msg = json!(["AUTH", auth_ev]);
+                                    ws.send(WsMessage::text(msg.to_string())).await.map_err(
+                                        |e| format!("relay AUTH send failed on '{url}': {e}"),
+                                    )?;
+                                }
+                            }
+                            Some("OK") => {
+                                if let Some(ref auth_id) = sent_auth_id {
+                                    if arr[1].as_str() == Some(auth_id.as_str()) {
+                                        if arr[2].as_bool().unwrap_or(false) {
+                                            nip42_authed_relays.push(url.clone());
+                                            break;
+                                        }
+                                        let reason = arr[3].as_str().unwrap_or("auth rejected");
+                                        return Err(format!(
+                                            "relay '{url}' rejected NIP-42 AUTH: {reason}"
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+
         let _ = ws.close(None).await;
         relays_ok.push(url.clone());
     }
     Ok(NostrProbe {
         npub: ident.npub,
         relays_ok,
+        nip42_authed_relays,
     })
 }
 
@@ -309,7 +369,12 @@ fn spawn_relay_worker(
 
                     let mut pending_acks: HashMap<String, oneshot::Sender<Result<(), String>>> =
                         HashMap::new();
+                    let mut pending_auth_id: Option<String> = None;
                     let mut shutdown = shutdown_rx.clone();
+                    let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+                    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    keepalive.tick().await;
+                    let mut last_rx = tokio::time::Instant::now();
 
                     loop {
                         tokio::select! {
@@ -317,6 +382,21 @@ fn spawn_relay_worker(
                                 if *shutdown.borrow() {
                                     let _ = write.close().await;
                                     return;
+                                }
+                            }
+                            _ = keepalive.tick() => {
+                                if last_rx.elapsed() >= IDLE_READ_TIMEOUT {
+                                    log_event(
+                                        log_fmt,
+                                        "warn",
+                                        "nostr_relay_idle_timeout",
+                                        &url,
+                                    );
+                                    let _ = write.close().await;
+                                    break;
+                                }
+                                if write.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                                    break;
                                 }
                             }
                             maybe_pub = pub_rx.recv() => {
@@ -331,13 +411,94 @@ fn spawn_relay_worker(
                             }
                             ws_item = read.next() => {
                                 let Some(Ok(frame)) = ws_item else { break };
-                                let WsMessage::Text(text) = frame else { continue };
+                                last_rx = tokio::time::Instant::now();
+                                let text = match frame {
+                                    WsMessage::Text(t) => t,
+                                    WsMessage::Ping(payload) => {
+                                        if write.send(WsMessage::Pong(payload)).await.is_err() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    WsMessage::Pong(_) => continue,
+                                    WsMessage::Close(_) => break,
+                                    _ => continue,
+                                };
                                 let Ok(arr) = serde_json::from_str::<Value>(text.as_str()) else { continue };
                                 match arr[0].as_str() {
+                                    Some("AUTH") => {
+                                        if let Some(challenge) = arr[1].as_str() {
+                                            if !cfg.allow_nip42_auth {
+                                                log_event(
+                                                    log_fmt,
+                                                    "warn",
+                                                    "nostr_nip42_auth_ignored",
+                                                    &format!("{url} (set allow_nip42_auth = true to authenticate)"),
+                                                );
+                                                continue;
+                                            }
+                                            match build_nip42_auth_event(
+                                                &identity.secret_key,
+                                                &url,
+                                                challenge,
+                                                now_secs(),
+                                            ) {
+                                                Ok(auth_ev) => {
+                                                    pending_auth_id = Some(auth_ev.id.clone());
+                                                    let msg = json!(["AUTH", auth_ev]);
+                                                    if write.send(WsMessage::text(msg.to_string())).await.is_err() {
+                                                        break;
+                                                    }
+                                                    log_event(
+                                                        log_fmt,
+                                                        "info",
+                                                        "nostr_nip42_auth_sent",
+                                                        &url,
+                                                    );
+                                                }
+                                                Err(err) => log_event(
+                                                    log_fmt,
+                                                    "warn",
+                                                    "nostr_nip42_auth_error",
+                                                    &err.to_string(),
+                                                ),
+                                            }
+                                        }
+                                    }
                                     Some("OK") => {
                                         if let Some(ev_id) = arr[1].as_str() {
-                                            if let Some(ack_tx) = pending_acks.remove(ev_id) {
-                                                let accepted = arr[2].as_bool().unwrap_or(false);
+                                            let accepted = arr[2].as_bool().unwrap_or(false);
+                                            if pending_auth_id.as_deref() == Some(ev_id) {
+                                                pending_auth_id = None;
+                                                if accepted {
+                                                    log_event(
+                                                        log_fmt,
+                                                        "info",
+                                                        "nostr_nip42_authenticated",
+                                                        &url,
+                                                    );
+                                                    let _ = write.send(WsMessage::text(dm_req.to_string())).await;
+                                                    if cfg.use_nip65 && !route_authors.is_empty() {
+                                                        let nip65_req = json!([
+                                                            "REQ",
+                                                            "intermesh-nip65",
+                                                            {
+                                                                "kinds": [KIND_NIP65_RELAYS],
+                                                                "authors": route_authors
+                                                            }
+                                                        ]);
+                                                        let _ = write.send(WsMessage::text(nip65_req.to_string())).await;
+                                                    }
+                                                } else {
+                                                    let reason = arr[3].as_str().unwrap_or("rejected");
+                                                    log_event(
+                                                        log_fmt,
+                                                        "warn",
+                                                        "nostr_nip42_auth_rejected",
+                                                        &format!("{url}: {reason}"),
+                                                    );
+                                                }
+                                            } else if let Some(ack_tx) = pending_acks.remove(ev_id) {
                                                 if accepted {
                                                     let _ = ack_tx.send(Ok(()));
                                                 } else {

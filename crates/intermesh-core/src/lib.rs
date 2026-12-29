@@ -1,5 +1,14 @@
 #![forbid(unsafe_code)]
-#![doc = "Hardware-free canonical model, clean-room wire codecs, airtime/dedup, and pure translators for intermesh."]
+//! Hardware-free canonical model, clean-room wire codecs, airtime/dedup, and pure translators for `intermesh`.
+//!
+//! ```
+//! use std::str::FromStr;
+//! use intermesh_core::{CanonicalId, Network};
+//!
+//! let id = CanonicalId::from_str("mt:!20000002").unwrap();
+//! assert_eq!(id.network(), Network::Meshtastic);
+//! assert_eq!(id.to_string(), "mt:!20000002");
+//! ```
 
 pub mod airtime;
 pub mod chunk;
@@ -15,5 +24,6 @@ pub use dedup::{DedupCache, DedupEntry, DedupSnapshot};
 pub use error::Error;
 pub use model::{CanonicalId, ChannelKey, DirectMessage, Message, Network, TextMessage};
 pub use router::{
-    ChannelRoute, DirectRoute, Direction, DropReason, OutboundAction, RouteDecision, Router,
+    ChannelRoute, DirectRoute, Direction, DropReason, KithMootDirection, KithMootRoute,
+    OutboundAction, RouteDecision, Router,
 };

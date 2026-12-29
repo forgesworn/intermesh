@@ -1,7 +1,7 @@
 use intermesh_core::model::hex_encode;
 use intermesh_nostr::event::{
-    compute_event_id, parse_nip65_relays, sign_event, sign_event_with_aux, verify_event,
-    NostrEvent, KIND_NIP65_RELAYS, KIND_NIP78_APP_DATA,
+    build_nip42_auth_event, compute_event_id, parse_nip65_relays, sign_event, sign_event_with_aux,
+    verify_event, NostrEvent, KIND_AUTH, KIND_NIP65_RELAYS, KIND_NIP78_APP_DATA,
 };
 use intermesh_nostr::identity::{
     create_blind_proof, create_full_proof, decode_nsec, encode_nsec, from_nip78_event,
@@ -283,4 +283,25 @@ fn nip65_parses_read_write_and_scheme_policy() {
 
     let (read_all, _) = parse_nip65_relays(&ev, true);
     assert!(read_all.contains(&"ws://plain.example".to_string()));
+}
+
+#[test]
+fn nip42_auth_event_signs_relay_and_challenge() {
+    let mut sk = [0u8; 32];
+    sk[31] = 41;
+    let ev =
+        build_nip42_auth_event(&sk, "wss://wok.example.org", "chal-123", 1_700_000_200).unwrap();
+    assert_eq!(ev.kind, KIND_AUTH);
+    assert_eq!(ev.content, "");
+    assert_eq!(
+        ev.tags,
+        vec![
+            vec!["relay".to_string(), "wss://wok.example.org".to_string()],
+            vec!["challenge".to_string(), "chal-123".to_string()],
+        ]
+    );
+    verify_event(&ev).unwrap();
+
+    assert!(build_nip42_auth_event(&sk, "", "chal-123", 1_700_000_200).is_err());
+    assert!(build_nip42_auth_event(&sk, "wss://wok.example.org", "  ", 1_700_000_200).is_err());
 }

@@ -11,6 +11,7 @@ pub enum Network {
     Meshtastic,
     MeshCore,
     Nostr,
+    KithMoot,
 }
 
 impl fmt::Display for Network {
@@ -19,6 +20,7 @@ impl fmt::Display for Network {
             Self::Meshtastic => f.write_str("meshtastic"),
             Self::MeshCore => f.write_str("meshcore"),
             Self::Nostr => f.write_str("nostr"),
+            Self::KithMoot => f.write_str("kithmoot"),
         }
     }
 }

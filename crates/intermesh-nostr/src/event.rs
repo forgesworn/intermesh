@@ -14,6 +14,7 @@ pub const KIND_RUMOR_DM: u16 = 14;
 pub const KIND_SEAL: u16 = 13;
 pub const KIND_GIFT_WRAP: u16 = 1059;
 pub const KIND_NIP65_RELAYS: u16 = 10002;
+pub const KIND_AUTH: u16 = 22242;
 pub const KIND_NIP78_APP_DATA: u16 = 30078;
 
 /// Standard NIP-01 signed Nostr event.
@@ -102,6 +103,25 @@ pub fn verify_event(ev: &NostrEvent) -> Result<(), NostrError> {
         Signature::try_from(sig_bytes.as_slice()).map_err(|_| NostrError::InvalidSignature)?;
     vk.verify_raw(&id_bytes, &sig)
         .map_err(|_| NostrError::InvalidSignature)
+}
+
+/// Signs a NIP-42 client authentication event (`kind:22242`) for private relays such as Wok.
+pub fn build_nip42_auth_event(
+    sk: &[u8; 32],
+    relay_url: &str,
+    challenge: &str,
+    created_at: u64,
+) -> Result<NostrEvent, NostrError> {
+    if relay_url.trim().is_empty() || challenge.trim().is_empty() {
+        return Err(NostrError::InvalidEvent(
+            "NIP-42 relay and challenge must not be empty",
+        ));
+    }
+    let tags = vec![
+        vec!["relay".to_string(), relay_url.to_string()],
+        vec!["challenge".to_string(), challenge.to_string()],
+    ];
+    sign_event(sk, created_at, KIND_AUTH, tags, String::new())
 }
 
 /// Extracts `(read_relays, write_relays)` from a kind `10002` NIP-65 relay list event.

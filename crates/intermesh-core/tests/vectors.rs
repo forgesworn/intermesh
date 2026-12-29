@@ -13,10 +13,11 @@ use intermesh_core::wire::meshcore::{
     self, cmd_app_start, cmd_device_query, cmd_get_contacts, cmd_send_channel_txt_msg,
     cmd_send_txt_msg, cmd_sync_next_message, parse_response, Deframer as McDeframer, Response,
     CMD_APP_START, CMD_DEVICE_QUERY, CMD_GET_CONTACTS, CMD_SEND_CHANNEL_TXT_MSG, CMD_SEND_TXT_MSG,
-    CMD_SYNC_NEXT_MESSAGE, MAX_FRAME as MC_MAX_FRAME, PUSH_MSG_WAITING, PUSH_SEND_CONFIRMED,
-    RESP_CHANNEL_MSG, RESP_CHANNEL_MSG_V3, RESP_CONTACT, RESP_CONTACTS_START, RESP_CONTACT_MSG,
-    RESP_CONTACT_MSG_V3, RESP_DEVICE_INFO, RESP_END_OF_CONTACTS, RESP_ERR, RESP_NO_MORE_MESSAGES,
-    RESP_OK, RESP_SELF_INFO, RESP_SENT, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN,
+    CMD_SYNC_NEXT_MESSAGE, MAX_FRAME as MC_MAX_FRAME, PUSH_ADVERT, PUSH_CONTACT_DELETED,
+    PUSH_MSG_WAITING, PUSH_NEW_ADVERT, PUSH_SEND_CONFIRMED, RESP_CHANNEL_MSG, RESP_CHANNEL_MSG_V3,
+    RESP_CONTACT, RESP_CONTACTS_START, RESP_CONTACT_MSG, RESP_CONTACT_MSG_V3, RESP_DEVICE_INFO,
+    RESP_END_OF_CONTACTS, RESP_ERR, RESP_NO_MORE_MESSAGES, RESP_OK, RESP_SELF_INFO, RESP_SENT,
+    TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN,
 };
 use intermesh_core::wire::meshtastic::{
     self, parse_from_radio, pb, to_radio_heartbeat, to_radio_text, to_radio_want_config,
@@ -551,6 +552,30 @@ fn meshcore_wire_golden_vectors_and_firmware_layouts() {
         }
         other => panic!("unexpected: {other:?}"),
     }
+
+    // PUSH_ADVERT, PUSH_NEW_ADVERT, and PUSH_CONTACT_DELETED (companion-v1.19.0)
+    let mut adv = vec![PUSH_ADVERT];
+    adv.extend_from_slice(&[0x33; 32]);
+    assert_eq!(parse_response(&adv).unwrap(), Response::Advert([0x33; 32]));
+    assert!(parse_response(&[PUSH_ADVERT, 0x01]).is_err());
+
+    let mut new_adv = contact_frame.clone();
+    new_adv[0] = PUSH_NEW_ADVERT;
+    match parse_response(&new_adv).unwrap() {
+        Response::NewAdvert(c) => {
+            assert_eq!(c.pubkey, [0x55; 32]);
+            assert_eq!(c.name, "Alice");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let mut del = vec![PUSH_CONTACT_DELETED];
+    del.extend_from_slice(&[0x44; 32]);
+    assert_eq!(
+        parse_response(&del).unwrap(),
+        Response::ContactDeleted([0x44; 32])
+    );
+    assert!(parse_response(&[PUSH_CONTACT_DELETED, 0x01]).is_err());
 }
 
 #[test]
@@ -977,5 +1002,117 @@ fn router_handles_dual_mode_routes_direction_dedup_and_caps() {
     assert_eq!(
         router.route(&fourth, 107_000),
         RouteDecision::Dropped(DropReason::RateLimited)
+    );
+}
+
+#[test]
+fn router_handles_kithmoot_room_routes_directions_and_dedup() {
+    use intermesh_core::airtime::RateLimiter;
+    use intermesh_core::dedup::DedupCache;
+    use intermesh_core::model::{DirectMessage, TextMessage};
+    use intermesh_core::router::{
+        DropReason, KithMootDirection, KithMootRoute, OutboundAction, RouteDecision, Router,
+    };
+
+    let mut router = Router::new(
+        Vec::new(),
+        Vec::new(),
+        3,
+        DedupCache::new(60, 16),
+        RateLimiter::new(10, 20),
+    )
+    .with_kithmoot_routes(vec![
+        KithMootRoute {
+            name: "room-ops".into(),
+            room_channel: "chat".into(),
+            meshtastic_channel: Some(1),
+            meshtastic_node: None,
+            meshcore_channel: Some(2),
+            meshcore_prefix: None,
+            direction: KithMootDirection::Both,
+            prefix: "[Room] ".into(),
+        },
+        KithMootRoute {
+            name: "radio-only".into(),
+            room_channel: "agents".into(),
+            meshtastic_channel: None,
+            meshtastic_node: Some(0x2000_0002),
+            meshcore_channel: None,
+            meshcore_prefix: None,
+            direction: KithMootDirection::ToKithMoot,
+            prefix: "[Field] ".into(),
+        },
+    ]);
+
+    let from_room = Message::Text(TextMessage {
+        from: None,
+        channel: ChannelKey::Named("chat".into()),
+        text: "Alice: hello room".into(),
+        origin_net: Network::KithMoot,
+        origin_msg_id: "km-1".into(),
+        rx_time: 200,
+    });
+    assert_eq!(
+        router.route(&from_room, 200_000),
+        RouteDecision::Deliver(vec![
+            OutboundAction::MeshtasticChannel {
+                channel: 1,
+                chunks: vec!["[Room] Alice: hello room".into()],
+            },
+            OutboundAction::MeshCoreChannel {
+                channel: 2,
+                chunks: vec!["[Room] Alice: hello room".into()],
+            },
+        ])
+    );
+
+    assert_eq!(
+        router.route(&from_room, 200_500),
+        RouteDecision::Dropped(DropReason::Duplicate)
+    );
+
+    let from_mt = Message::Text(TextMessage {
+        from: Some(CanonicalId::Meshtastic(0x2000_0002)),
+        channel: ChannelKey::Index(1),
+        text: "field check".into(),
+        origin_net: Network::Meshtastic,
+        origin_msg_id: "mt-km-1".into(),
+        rx_time: 201,
+    });
+    assert_eq!(
+        router.route(&from_mt, 201_000),
+        RouteDecision::Deliver(vec![OutboundAction::KithMootSay {
+            channel: None,
+            text: "[Room] field check".into(),
+        }])
+    );
+
+    let dm_to_agents = Message::Direct(DirectMessage {
+        from: CanonicalId::Meshtastic(0x2000_0002),
+        to: CanonicalId::Meshtastic(0x1000_0001),
+        text: "status ping".into(),
+        origin_net: Network::Meshtastic,
+        origin_msg_id: "mt-dm-1".into(),
+        rx_time: 202,
+    });
+    assert_eq!(
+        router.route(&dm_to_agents, 202_000),
+        RouteDecision::Deliver(vec![OutboundAction::KithMootSay {
+            channel: Some("agents".into()),
+            text: "[Field] status ping".into(),
+        }])
+    );
+
+    let blocked = Message::Text(TextMessage {
+        from: None,
+        channel: ChannelKey::Named("agents".into()),
+        text: "should stay in room".into(),
+        origin_net: Network::KithMoot,
+        origin_msg_id: "km-2".into(),
+        rx_time: 203,
+    });
+    assert_eq!(
+        router.route(&blocked, 203_000),
+        RouteDecision::Dropped(DropReason::LoopPrevented)
     );
 }

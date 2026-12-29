@@ -28,7 +28,7 @@ use intermesh_core::wire::meshtastic::{
     self, pb, Deframer as MtDeframer, BROADCAST, PORT_TEXT_MESSAGE_APP,
 };
 use intermesh_core::wire::nostr::encode_npub;
-use intermesh_nostr::event::{NostrEvent, KIND_GIFT_WRAP};
+use intermesh_nostr::event::{verify_event, NostrEvent, KIND_AUTH, KIND_GIFT_WRAP};
 use intermesh_nostr::identity::{encode_nsec, generate_secret, pubkey_from_secret, NsecTreeRoot};
 use intermesh_nostr::nip17::{gift_wrap, unwrap_gift_wrap};
 
@@ -206,6 +206,17 @@ impl FakeMeshtastic {
                                                 let mut fr3 = Vec::new();
                                                 pb::bytes(&mut fr3, 11, &qs);
                                                 let _ = w.write_all(&meshtastic::frame(&fr3).unwrap()).await;
+
+                                                let mut user = Vec::new();
+                                                pb::bytes(&mut user, 1, format!("!{my_node_num:08x}").as_bytes());
+                                                pb::bytes(&mut user, 2, b"Fake Radio");
+                                                pb::bytes(&mut user, 3, b"FAKE");
+                                                let mut ni = Vec::new();
+                                                pb::uint(&mut ni, 1, u64::from(my_node_num));
+                                                pb::bytes(&mut ni, 2, &user);
+                                                let mut fr_ni = Vec::new();
+                                                pb::bytes(&mut fr_ni, 4, &ni);
+                                                let _ = w.write_all(&meshtastic::frame(&fr_ni).unwrap()).await;
 
                                                 let mut fr4 = Vec::new();
                                                 pb::uint(&mut fr4, 7, cfg_id);
@@ -509,17 +520,28 @@ struct FakeRelay {
     url: String,
     events: Arc<Mutex<Vec<NostrEvent>>>,
     tx: broadcast::Sender<NostrEvent>,
+    auth_count: Arc<AtomicUsize>,
 }
 
 impl FakeRelay {
     async fn start() -> Self {
+        Self::start_inner(false).await
+    }
+
+    async fn start_with_nip42() -> Self {
+        Self::start_inner(true).await
+    }
+
+    async fn start_inner(require_auth: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let events = Arc::new(Mutex::new(Vec::new()));
         let (tx, _) = broadcast::channel::<NostrEvent>(128);
+        let auth_count = Arc::new(AtomicUsize::new(0));
 
         let events_cl = events.clone();
         let tx_cl = tx.clone();
+        let auth_cl = auth_count.clone();
 
         tokio::spawn(async move {
             loop {
@@ -528,6 +550,7 @@ impl FakeRelay {
                 };
                 let events = events_cl.clone();
                 let tx = tx_cl.clone();
+                let auth_count = auth_cl.clone();
                 let mut rx = tx.subscribe();
 
                 tokio::spawn(async move {
@@ -536,10 +559,25 @@ impl FakeRelay {
                     };
                     let (mut write, mut read) = ws.split();
                     let mut subs: Vec<(String, Value)> = Vec::new();
+                    let mut authed = !require_auth;
+                    let challenge = "wok-test-challenge";
+                    if require_auth {
+                        let challenge_msg = json!(["AUTH", challenge]);
+                        if write
+                            .send(WsMessage::text(challenge_msg.to_string()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
 
                     loop {
                         tokio::select! {
                             Ok(ev) = rx.recv() => {
+                                if !authed {
+                                    continue;
+                                }
                                 for (sub_id, filter) in &subs {
                                     if matches_filter(&ev, filter) {
                                         let msg = json!(["EVENT", sub_id, ev]);
@@ -554,9 +592,32 @@ impl FakeRelay {
                                 let WsMessage::Text(text) = frame else { continue };
                                 let Ok(arr) = serde_json::from_str::<Value>(text.as_str()) else { continue };
                                 match arr[0].as_str() {
+                                    Some("AUTH") => {
+                                        if let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[1].clone()) {
+                                            let id = ev.id.clone();
+                                            let valid_chal = ev.tags.iter().any(|t| {
+                                                t.first().map(String::as_str) == Some("challenge")
+                                                    && t.get(1).map(String::as_str) == Some(challenge)
+                                            });
+                                            if ev.kind == KIND_AUTH && valid_chal && verify_event(&ev).is_ok() {
+                                                authed = true;
+                                                auth_count.fetch_add(1, Ordering::SeqCst);
+                                                let ok = json!(["OK", id, true, ""]);
+                                                let _ = write.send(WsMessage::text(ok.to_string())).await;
+                                            } else {
+                                                let ok = json!(["OK", id, false, "invalid-auth"]);
+                                                let _ = write.send(WsMessage::text(ok.to_string())).await;
+                                            }
+                                        }
+                                    }
                                     Some("EVENT") => {
                                         if let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[1].clone()) {
                                             let id = ev.id.clone();
+                                            if !authed {
+                                                let ok = json!(["OK", id, false, "auth-required"]);
+                                                let _ = write.send(WsMessage::text(ok.to_string())).await;
+                                                continue;
+                                            }
                                             events.lock().await.push(ev.clone());
                                             let _ = tx.send(ev);
                                             let ok = json!(["OK", id, true, ""]);
@@ -565,6 +626,11 @@ impl FakeRelay {
                                     }
                                     Some("REQ") => {
                                         if let Some(sub_id) = arr[1].as_str() {
+                                            if !authed {
+                                                let closed = json!(["CLOSED", sub_id, "auth-required: Wok sheltered door"]);
+                                                let _ = write.send(WsMessage::text(closed.to_string())).await;
+                                                continue;
+                                            }
                                             let filter = arr[2].clone();
                                             let snapshot = events.lock().await.clone();
                                             for ev in snapshot {
@@ -593,7 +659,12 @@ impl FakeRelay {
             }
         });
 
-        Self { url, events, tx }
+        Self {
+            url,
+            events,
+            tx,
+            auth_count,
+        }
     }
 
     async fn publish(&self, ev: NostrEvent) {
@@ -1416,16 +1487,21 @@ async fn e2e_shipped_examples_and_tilde_expansion_validate() {
     let nsec_path = config_dir.join("bridge.nsec");
     let nsec = encode_nsec(&generate_secret());
     fs::write(&nsec_path, format!("{}\n", *nsec)).expect("write bridge.nsec");
+    let link_path = config_dir.join("kithmoot-link.txt");
+    fs::write(&link_path, "https://kithmoot.app/j/#test-link\n").expect("write kithmoot-link.txt");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&nsec_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        fs::set_permissions(&link_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
     }
 
     let bin = env!("CARGO_BIN_EXE_intermesh");
     for (name, rel_path) in [
         ("cross-country-nostr", "examples/cross-country-nostr.toml"),
         ("meshcore-nostr", "examples/meshcore-nostr.toml"),
+        ("kithmoot-room-bridge", "examples/kithmoot-room-bridge.toml"),
+        ("wok-private-relay", "examples/wok-private-relay.toml"),
     ] {
         let raw = fs::read_to_string(repo_root.join(rel_path)).expect("read example");
         let cfg_path = tmp.path().join(format!("{name}.toml"));
@@ -1457,4 +1533,466 @@ async fn e2e_shipped_examples_and_tilde_expansion_validate() {
             "{name} unexpectedly failed nsec permissions/tilde check:\n{stdout}"
         );
     }
+}
+
+#[tokio::test]
+async fn e2e_cli_ports_probe_status_init_and_check_json() {
+    let tmp = TempDir::new("cli-ops");
+    let bin = env!("CARGO_BIN_EXE_intermesh");
+
+    let mt_self = 0x1000_0001u32;
+    let mc_self = [0x11u8; 32];
+    let alice_mc = [0x22u8; 32];
+    let mt = FakeMeshtastic::start(mt_self).await;
+    let mc = FakeMeshCore::start(mc_self, vec![(alice_mc, "Alice".into())]).await;
+
+    // 1. ports --json
+    let ports_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["ports", "--json"])
+            .output()
+            .expect("run ports")
+    })
+    .await
+    .unwrap();
+    assert!(ports_out.status.success());
+    let ports_json: Value = serde_json::from_slice(&ports_out.stdout).expect("ports json");
+    assert!(ports_json.get("ports").and_then(Value::as_array).is_some());
+
+    // 2. probe --meshtastic --json
+    let mt_addr = mt.addr.clone();
+    let mt_probe_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["probe", "--meshtastic", &mt_addr, "--json"])
+            .output()
+            .expect("probe mt")
+    })
+    .await
+    .unwrap();
+    assert!(
+        mt_probe_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&mt_probe_out.stderr)
+    );
+    let mt_probe_json: Value = serde_json::from_slice(&mt_probe_out.stdout).expect("mt probe json");
+    assert_eq!(mt_probe_json["node_id"], "!10000001");
+    assert_eq!(mt_probe_json["nodes"][0]["short_name"], "FAKE");
+
+    // 3. probe --meshcore --json
+    let mc_addr = mc.addr.clone();
+    let mc_probe_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["probe", "--meshcore", &mc_addr, "--json"])
+            .output()
+            .expect("probe mc")
+    })
+    .await
+    .unwrap();
+    assert!(
+        mc_probe_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&mc_probe_out.stderr)
+    );
+    let mc_probe_json: Value = serde_json::from_slice(&mc_probe_out.stdout).expect("mc probe json");
+    assert_eq!(mc_probe_json["model"], "Heltec V3");
+    assert_eq!(mc_probe_json["max_channels"], 40);
+    assert_eq!(mc_probe_json["contacts"][0]["name"], "Alice");
+
+    // 4. init across all 4 modes creates 0600 valid TOML files
+    for (mode, filename) in [
+        ("local", "local.toml"),
+        ("solo-mt", "solo-mt.toml"),
+        ("solo-mc", "solo-mc.toml"),
+        ("cross-country", "cross.toml"),
+    ] {
+        let out_cfg = tmp.path().join(filename);
+        let out_cfg_arg = out_cfg.clone();
+        let mode_owned = mode.to_string();
+        let init_out = tokio::task::spawn_blocking(move || {
+            Command::new(bin)
+                .args(["init", "--mode", &mode_owned, "--out"])
+                .arg(&out_cfg_arg)
+                .output()
+                .expect("run init")
+        })
+        .await
+        .unwrap();
+        assert!(init_out.status.success(), "init failed for {mode}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm = fs::metadata(&out_cfg).unwrap().permissions().mode() & 0o777;
+            assert_eq!(perm, 0o600);
+        }
+    }
+
+    // 5. check --json emits [WARN] when MeshCore peer prefix is absent from contacts, and status --json works
+    let state_path = tmp.path().join("status-state.json");
+    let warn_cfg = tmp.path().join("warn-check.toml");
+    fs::write(
+        &warn_cfg,
+        format!(
+            r#"
+[bridge]
+state_file = {:?}
+
+[meshtastic]
+host = {:?}
+
+[meshcore]
+host = {:?}
+
+[[direct_routes]]
+name = "missing-peer"
+meshtastic_node = "!20000002"
+meshcore_pubkey = "999999999999"
+"#,
+            state_path, mt.addr, mc.addr
+        ),
+    )
+    .unwrap();
+
+    let warn_cfg_arg = warn_cfg.clone();
+    let check_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["check", "--config"])
+            .arg(&warn_cfg_arg)
+            .args(["--verbose", "--json"])
+            .output()
+            .expect("check json")
+    })
+    .await
+    .unwrap();
+    assert!(check_out.status.success());
+    let check_json: Value = serde_json::from_slice(&check_out.stdout).expect("check json");
+    assert_eq!(check_json["ok"], true);
+    assert_eq!(
+        check_json["warnings"].as_array().map(Vec::len),
+        Some(1),
+        "expected missing contact warning: {check_json}"
+    );
+
+    // 6. status --json reports dedup and rolling airtime
+    let status_cfg_arg = warn_cfg.clone();
+    let status_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["status", "--config"])
+            .arg(&status_cfg_arg)
+            .arg("--json")
+            .output()
+            .expect("status json")
+    })
+    .await
+    .unwrap();
+    assert!(status_out.status.success());
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).expect("status json");
+    assert_eq!(status_json["routes"]["direct"], 1);
+    assert_eq!(status_json["dedup"]["total"], 0);
+    assert_eq!(
+        status_json["meshtastic_airtime"]["cap_ms_per_hour"],
+        180_000
+    );
+    assert_eq!(status_json["meshcore_airtime"]["cap_ms_per_hour"], 180_000);
+
+    // 7. keygen --json & derive --json
+    let root_nsec = tmp.path().join("json-root.nsec");
+    let root_arg = root_nsec.clone();
+    let kg_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["keygen", "--out"])
+            .arg(&root_arg)
+            .arg("--json")
+            .output()
+            .expect("keygen json")
+    })
+    .await
+    .unwrap();
+    assert!(kg_out.status.success());
+    let kg_json: Value = serde_json::from_slice(&kg_out.stdout).expect("keygen json");
+    assert!(kg_json["npub"].as_str().unwrap().starts_with("npub1"));
+    assert!(kg_json.get("nsec").is_none());
+
+    let drv_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["derive", "--persona", "intermesh", "--nsec-file"])
+            .arg(&root_nsec)
+            .args(["--print-proof", "--json"])
+            .output()
+            .expect("derive json")
+    })
+    .await
+    .unwrap();
+    assert!(drv_out.status.success());
+    let drv_json: Value = serde_json::from_slice(&drv_out.stdout).expect("derive json");
+    assert!(drv_json["child_npub"]
+        .as_str()
+        .unwrap()
+        .starts_with("npub1"));
+    assert_eq!(drv_json["nip78_proof_event"]["kind"], 30078);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_sigterm_flushes_state_cleanly() {
+    let tmp = TempDir::new("sigterm");
+    let state_path = tmp.path().join("state.json");
+    let cfg_path = tmp.path().join("cfg.toml");
+    let mt = FakeMeshtastic::start(0x1000_0001).await;
+    let mc = FakeMeshCore::start([0x11u8; 32], Vec::new()).await;
+
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[bridge]
+state_file = {:?}
+
+[meshtastic]
+host = {:?}
+
+[meshcore]
+host = {:?}
+
+[[channel_routes]]
+name = "ops"
+meshtastic_channel = 1
+meshcore_channel = 1
+"#,
+            state_path, mt.addr, mc.addr
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_intermesh");
+    let child = Command::new(bin)
+        .args(["run", "--config"])
+        .arg(&cfg_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn intermesh run");
+
+    wait_until(Duration::from_secs(5), || {
+        mt.conns.load(Ordering::SeqCst) >= 1 && mc.conns.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let pid = child.id().to_string();
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success());
+
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output().expect("wait child"))
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr:\n{stderr}");
+    assert!(stderr.contains("daemon_stopped"), "stderr:\n{stderr}");
+    assert!(state_path.exists());
+}
+
+#[tokio::test]
+async fn e2e_wok_nip42_auth_required_relay() {
+    let tmp = TempDir::new("wok-nip42");
+    let bridge_nsec = tmp.path().join("bridge.nsec");
+    let bridge_sk = generate_secret();
+    let bridge_pk = pubkey_from_secret(&bridge_sk).unwrap();
+    write_owner_only(&bridge_nsec, &format!("{}\n", *encode_nsec(&bridge_sk)));
+
+    let friend_sk = generate_secret();
+    let friend_pk = pubkey_from_secret(&friend_sk).unwrap();
+    let friend_npub = encode_npub(&friend_pk);
+
+    let mt = FakeMeshtastic::start(0x1000_0001).await;
+    let relay = FakeRelay::start_with_nip42().await;
+
+    // 1. With allow_nip42_auth = false, bridge never discloses identity via AUTH.
+    let no_auth_cfg = Config::from_toml_str(&format!(
+        r#"
+[meshtastic]
+host = {:?}
+send_gap_ms = 20
+
+[nostr]
+nsec_file = {:?}
+allow_insecure_ws = true
+allow_nip42_auth = false
+use_nip65 = false
+relays = [{:?}]
+
+[[direct_routes]]
+name = "friend"
+meshtastic_node = "!20000002"
+nostr_npub = {:?}
+"#,
+        mt.addr, bridge_nsec, relay.url, friend_npub
+    ))
+    .unwrap();
+
+    let h1 = daemon::start(no_auth_cfg).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(relay.auth_count.load(Ordering::SeqCst), 0);
+    h1.shutdown().await.unwrap();
+
+    // 2. With allow_nip42_auth = true, bridge authenticates and delivers inbound NIP-17 DM to radio.
+    let auth_cfg = Config::from_toml_str(&format!(
+        r#"
+[meshtastic]
+host = {:?}
+send_gap_ms = 20
+
+[nostr]
+nsec_file = {:?}
+allow_insecure_ws = true
+allow_nip42_auth = true
+use_nip65 = false
+relays = [{:?}]
+
+[[direct_routes]]
+name = "friend"
+meshtastic_node = "!20000002"
+nostr_npub = {:?}
+prefix = "[Wok] "
+"#,
+        mt.addr, bridge_nsec, relay.url, friend_npub
+    ))
+    .unwrap();
+
+    let h2 = daemon::start(auth_cfg).await.unwrap();
+    wait_until(Duration::from_secs(5), || {
+        relay.auth_count.load(Ordering::SeqCst) >= 1 && mt.conns.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+
+    let wrap = gift_wrap(&friend_sk, &bridge_pk, "via sheltered wok", now_secs()).unwrap();
+    relay.publish(wrap).await;
+
+    wait_until_async(Duration::from_secs(5), || async {
+        !mt.received.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        mt.received.lock().await[0],
+        (0x2000_0002, 0, "[Wok] via sheltered wok".to_string())
+    );
+    h2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_kithmoot_stdio_room_bridge_round_trip() {
+    let tmp = TempDir::new("kithmoot-stdio");
+    let link_path = tmp.path().join("link.txt");
+    let capture_path = tmp.path().join("stdio-captured.jsonl");
+    let script_path = tmp.path().join("mock-kithmoot-agent.py");
+    write_owner_only(&link_path, "https://kithmoot.app/j/#test-room\n");
+
+    let py_script = r#"
+import json, os, sys
+
+assert os.environ.get("KITHMOOT_LINK") == "https://kithmoot.app/j/#test-room"
+cap = sys.argv[1]
+with open(cap, "w", encoding="utf-8") as f:
+    f.write(json.dumps({"event": "started"}) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+emit({"type": "ready", "protocolVersion": 1, "participant": "km-bot", "device": "dev1", "room": "r1", "url": "https://kithmoot.app/j/#test-room", "hosting": False})
+# Self-echo must be ignored
+emit({"type": "chat", "id": "self-1", "from": "km-bot", "name": "MeshBridge", "text": "ignore me", "sentAt": 1700000001000})
+# Inbound room chat must bridge to radio
+emit({"type": "chat", "id": "room-1", "from": "km-alice", "name": "Alice", "text": "hello from kithmoot", "sentAt": 1700000002000})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    with open(cap, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    cmd = json.loads(line)
+    if cmd.get("op") == "leave":
+        break
+"#;
+    fs::write(&script_path, py_script).unwrap();
+
+    let mt_self = 0x1000_0001u32;
+    let alice_mt = 0x2000_0002u32;
+    let mc_self = [0x11u8; 32];
+    let mt = FakeMeshtastic::start(mt_self).await;
+    let mc = FakeMeshCore::start(mc_self, Vec::new()).await;
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[meshtastic]
+host = {:?}
+send_gap_ms = 20
+
+[meshcore]
+host = {:?}
+send_gap_ms = 20
+
+[kithmoot]
+command = ["python3", {:?}, {:?}]
+link_file = {:?}
+send_gap_ms = 20
+
+[[kithmoot_routes]]
+name = "room-ops"
+room_channel = "chat"
+meshtastic_channel = 1
+meshcore_channel = 2
+direction = "both"
+prefix = "[Room] "
+"#,
+        mt.addr,
+        mc.addr,
+        script_path.display().to_string(),
+        capture_path.display().to_string(),
+        link_path
+    ))
+    .unwrap();
+
+    let handle = daemon::start(cfg).await.unwrap();
+
+    // 1. KithMoot room message forwarded to Meshtastic ch 1 + MeshCore ch 2 (self-echo skipped)
+    wait_until_async(Duration::from_secs(5), || async {
+        !mt.received.lock().await.is_empty() && !mc.received_channels.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(mt.received.lock().await.len(), 1);
+    assert_eq!(
+        mt.received.lock().await[0],
+        (
+            BROADCAST,
+            1,
+            "[Room] Alice: hello from kithmoot".to_string()
+        )
+    );
+    assert_eq!(
+        mc.received_channels.lock().await[0],
+        (2, "[Room] Alice: hello from kithmoot".to_string())
+    );
+
+    // 2. Meshtastic ch 1 message forwarded to KithMoot stdio {"op":"say"}
+    mt.inject_channel(alice_mt, 1, 0xbb01, "from lora radio");
+    wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(&capture_path)
+            .map(|s| s.contains("from lora radio"))
+            .unwrap_or(false)
+    })
+    .await;
+
+    handle.shutdown().await.unwrap();
+
+    let captured = fs::read_to_string(&capture_path).unwrap();
+    assert!(
+        captured.contains("\"op\": \"say\"") || captured.contains("\"op\":\"say\""),
+        "{captured}"
+    );
+    assert!(captured.contains("[Room] from lora radio"), "{captured}");
+    assert!(captured.contains("\"op\":\"leave\""), "{captured}");
 }

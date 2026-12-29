@@ -21,18 +21,40 @@ Meshtastic and MeshCore use incompatible LoRa radio parameters and packet format
 
 ---
 
-## 2. Build from source
+## 2. Install pre-built binaries, Docker, or build from source
+
+### Pre-built binaries (Linux & macOS)
+
+Release tarballs for `x86_64` and `arm64` include `SHA256SUMS.txt` and GitHub build provenance attestations (`scripts/install.sh` verifies the SHA-256 digest before installing into `~/.local/bin`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/forgesworn/intermesh/main/scripts/install.sh | sh
+```
+
+### Build from source
+
+Requires Rust 1.94 or later:
 
 ```sh
 cargo build --release --locked
 ./target/release/intermesh --version
 ```
 
-The release binary is created at `target/release/intermesh`.
+The release binary is written to `target/release/intermesh`. Or build a container with the bundled `Dockerfile`.
 
 ---
 
 ## 3. Prepare the radios and serial ports
+
+### Quick discovery and standalone radio probing
+
+Inspect candidate serial ports without opening any device, or probe a single radio directly before writing a config:
+
+```sh
+intermesh ports
+intermesh probe --meshtastic /dev/cu.usbserial-0001 --json
+intermesh probe --meshcore /dev/cu.usbmodem101 --json
+```
 
 ### Linux serial discovery and permissions
 
@@ -86,13 +108,15 @@ Notes for macOS:
 
 Use this mode when both networks meet at one Mac, Raspberry Pi, or Linux server.
 
-1. Copy the template config and restrict permissions:
+1. Generate an owner-only starter configuration (or copy `examples/local-mt-mc.toml`):
 
 ```sh
-mkdir -p ~/.config/intermesh ~/.local/state/intermesh
-cp examples/local-mt-mc.toml ~/.config/intermesh/local.toml
-chmod 600 ~/.config/intermesh/local.toml
+intermesh init --mode local --out ~/.config/intermesh/local.toml \
+  --mt-serial /dev/cu.usbserial-0001 \
+  --mc-serial /dev/cu.usbmodem101
 ```
+
+(Or copy `examples/local-mt-mc.toml` manually with `chmod 600`.)
 
 2. Edit `~/.config/intermesh/local.toml`:
    - Set `[meshtastic].serial` (or `host = "127.0.0.1:4403"` if using Wi-Fi TCP).
@@ -157,11 +181,11 @@ If `bridge.nsec` is copied onto a separate Raspberry Pi or server, copy **only**
 - Configure `relays = ["wss://..."]` explicitly (`intermesh` has zero default relays).
 - List your own phone Nostr `nostr_npub` alongside your handheld `meshtastic_node` or `meshcore_pubkey` in `[[direct_routes]]`.
 
-Run `intermesh check --config <file>` to confirm both the radio handshake and WebSocket connections to every configured relay pass, then run `intermesh run --config <file>`.
+Run `intermesh check --config <file> [--verbose] [--json]` to confirm radio handshakes and WebSocket relay connections pass, run `intermesh run --config <file>`, and inspect rolling airtime or deduplication state read-only with `intermesh status --config <file>`.
 
 ---
 
-## 6. Mode 3: Cross-country two-host bridge (Mesh <-> Nostr <-> Mesh)
+## 6. Mode 3: Cross-country two-host bridge and KithMoot / Wok integration
 
 Run `intermesh` on Host A (for example UK Meshtastic) and Host B (for example US MeshCore or Meshtastic). Each host needs its own derived bridge key (`bridge_a.nsec` -> `bridge_a_npub` on Host A, `bridge_b.nsec` -> `bridge_b_npub` on Host B):
 
@@ -299,5 +323,6 @@ tail -f /tmp/intermesh.out.log /tmp/intermesh.err.log
 
 - **LoRa RF is broadcast:** Any receiver in range can observe transmissions and estimate transmitter direction. Native MeshCore channel messages (`RESP_CHANNEL_MSG*`) also carry no authenticated sender key on the wire (`from: None`).
 - **Plaintext boundary on the bridge host:** The host running `intermesh` decrypts incoming NIP-17 gift wraps and writes text to local radio streams (and vice versa). Protect the bridge host accordingly.
-- **Nostr hop privacy:** Internet hops use NIP-44 v2 encryption inside NIP-17 gift wraps (`kind:1059`). Configure relays you operate or trust, and rotate derived personas if a bridge host is exposed.
-- **Verification scope (`v0.1.x`):** Automated unit, vector, and E2E suites cover codecs, routing, airtime/dedup state, and mock-radio/NIP-01 relay sessions across Linux and macOS. Physical hardware bench runs verified live 3-radio bidirectional `EU_868 LongFast` Meshtastic RF bridging over two-host NIP-17/44 plus live MeshCore `companion-v1.19.0` USB handshake, RF transmit, and restart deduplication; over-the-air MeshCore peer reception remains pending a second MeshCore radio.
+- **Nostr hop privacy and NIP-42:** Internet hops use NIP-44 v2 encryption inside NIP-17 gift wraps (`kind:1059`). Only enable `allow_nip42_auth = true` for private relays you trust (such as your own **Wok** relay). For ForgeSworn KithMoot room bridging, see [docs/FORGESWORN-ECOSYSTEM.md](FORGESWORN-ECOSYSTEM.md).
+- **TOML `[nostr]` `allow_nip42_auth` and `[kithmoot]` / `[[kithmoot_routes]]`:** See [examples/wok-private-relay.toml](../examples/wok-private-relay.toml), [examples/kithmoot-room-bridge.toml](../examples/kithmoot-room-bridge.toml), and `llms-full.txt` for all fields.
+- **Verification scope (`v0.2.0`):** Automated unit, vector, doc-test, robustness (`robustness.rs`), and E2E suites cover codecs, routing, airtime/dedup state, `SIGTERM`, `Wok` NIP-42 `AUTH`, `KithMoot` `stdio` bridging, and mock-radio/NIP-01 sessions across Linux and macOS. Physical hardware bench runs verified both live offline single-host Mode 1 LoRa bridging (`host-a` `!11223344` -> `EU_868 LongFast` RF -> `host-b` `!55667788` -> `host-b` `intermesh-mc` RF TX + `status --json` + `SIGTERM` state flush) and cross-host NIP-17/44 bridging with restart deduplication; over-the-air MeshCore peer reception remains pending a second MeshCore radio.
