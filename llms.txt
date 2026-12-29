@@ -24,6 +24,8 @@ Full AI and operator reference with wire protocol layouts, complete TOML schema,
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/forgesworn/intermesh/main/scripts/install.sh | sh
+# or from crates.io:
+cargo install intermesh --locked
 # or build from source:
 cargo build --release --locked
 ./target/release/intermesh --version

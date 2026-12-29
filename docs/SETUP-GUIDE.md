@@ -31,6 +31,13 @@ Release tarballs for `x86_64` and `arm64` include `SHA256SUMS.txt` and GitHub bu
 curl -fsSL https://raw.githubusercontent.com/forgesworn/intermesh/main/scripts/install.sh | sh
 ```
 
+### Install from crates.io
+
+```sh
+cargo install intermesh --locked
+intermesh --version
+```
+
 ### Build from source
 
 Requires Rust 1.94 or later:

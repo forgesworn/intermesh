@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/forgesworn/intermesh/actions/workflows/ci.yml/badge.svg)](https://github.com/forgesworn/intermesh/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/forgesworn/intermesh)](https://github.com/forgesworn/intermesh/releases)
+[![Crates.io](https://img.shields.io/crates/v/intermesh)](https://crates.io/crates/intermesh)
 [![Licence: MIT](https://img.shields.io/badge/Licence-MIT-blue.svg)](LICENSE)
 [![GitHub Sponsors](https://img.shields.io/github/sponsors/TheCryptoDonkey?logo=githubsponsors&color=ea4aaa&label=Sponsor)](https://github.com/sponsors/TheCryptoDonkey)
 [![Nostr](https://img.shields.io/badge/Nostr-Zap%20me-purple)](https://primal.net/p/npub1mgvlrnf5hm9yf0n5mf9nqmvarhvxkc6remu5ec3vf8r0txqkuk7su0e7q2)
@@ -38,8 +39,9 @@ Choose `intermesh` when you want a permissive MIT static binary that keeps both 
 ## Quick start (5 steps)
 
 ```sh
-# 1. Install the attested binary into ~/.local/bin (Linux or macOS)
+# 1. Install the attested binary into ~/.local/bin (Linux or macOS), or install from crates.io
 curl -fsSL https://raw.githubusercontent.com/forgesworn/intermesh/main/scripts/install.sh | sh
+# or: cargo install intermesh --locked
 
 # 2. Discover attached USB radios without opening serial ports
 intermesh ports
