@@ -178,7 +178,7 @@ fn cmd_keygen(args: &[String]) -> ExitCode {
     }
     println!("npub: {npub}");
     if print_nsec || out_path.is_none() {
-        println!("nsec: {}", &*nsec);
+        println!("nsec: {}", *nsec);
     }
     ExitCode::SUCCESS
 }
