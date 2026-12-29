@@ -1,11 +1,15 @@
-# Example Wave 2 configuration: bridge a local radio to a friend's Nostr identity
-# (or another intermesh bridge abroad) using NIP-17 gift-wrapped DMs.
+# Example Wave 2 configuration: bridge a local Meshtastic radio to a friend's
+# Nostr identity (or another intermesh bridge abroad) using NIP-17 gift-wrapped DMs.
 #
-# Generate or derive a dedicated sub-identity first:
+# Generate a root key and derive a dedicated bridge sub-identity first:
 #   intermesh keygen --out ~/.config/intermesh/root.nsec
-#   intermesh derive --persona intermesh --nsec-file ~/.config/intermesh/root.nsec --print-proof
+#   intermesh derive --persona intermesh --nsec-file ~/.config/intermesh/root.nsec \
+#     --out ~/.config/intermesh/bridge.nsec --print-proof
+#
+# Copy ONLY bridge.nsec (chmod 600) onto an always-on radio host.
 
 [bridge]
+# Leading "~/" expands against $HOME; use absolute paths under systemd or launchd.
 state_file = "~/.local/state/intermesh/state.json"
 max_chunks = 3
 dedup_ttl_secs = 172800
@@ -20,10 +24,12 @@ send_gap_ms = 2500
 airtime_cap_ms_per_hour = 180000
 
 [nostr]
-# Reference an owner-only (0600) nsec file or an environment variable (never inline).
-nsec_file = "~/.config/intermesh/root.nsec"
-derive_persona = "intermesh"
-publish_linkage_proof = true
+# Reference an owner-only (0600) nsec file or nsec_env (never put secrets inline).
+# When using pre-derived bridge.nsec, omit derive_persona so the key is not derived twice.
+nsec_file = "~/.config/intermesh/bridge.nsec"
+# Optional on trusted hosts that supply root.nsec directly and derive in memory:
+# derive_persona = "intermesh"
+# publish_linkage_proof = true
 use_nip65 = true
 # Configure your own relays explicitly; intermesh has zero default relays.
 relays = ["wss://relay.example.org"]

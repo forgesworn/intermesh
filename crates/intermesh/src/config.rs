@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -188,9 +189,21 @@ pub struct LoadedNostrIdentity {
 
 impl Config {
     pub fn from_toml_str(s: &str) -> Result<Self, String> {
-        let cfg: Self = toml::from_str(s).map_err(|e| format!("invalid TOML config: {e}"))?;
+        let mut cfg: Self = toml::from_str(s).map_err(|e| format!("invalid TOML config: {e}"))?;
+        cfg.normalize_paths();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    pub fn normalize_paths(&mut self) {
+        if let Some(ref mut path) = self.bridge.state_file {
+            *path = expand_tilde(path);
+        }
+        if let Some(ref mut nostr) = self.nostr {
+            if let Some(ref mut path) = nostr.nsec_file {
+                *path = expand_tilde(path);
+            }
+        }
     }
 
     pub fn load_file(path: &Path) -> Result<Self, String> {
@@ -516,4 +529,62 @@ fn parse_meshcore_key(raw: &str) -> Result<ParsedMeshcoreKey, String> {
 fn parse_nostr_npub(raw: &str) -> Result<[u8; 32], String> {
     let stripped = raw.strip_prefix("nostr:").unwrap_or(raw);
     decode_npub(stripped).map_err(|_| format!("invalid nostr npub '{raw}'"))
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    expand_tilde_with_home(path, std::env::var_os("HOME").as_deref())
+}
+
+fn expand_tilde_with_home(path: &Path, home: Option<&OsStr>) -> PathBuf {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return path.to_path_buf();
+    };
+    if path == Path::new("~") {
+        return PathBuf::from(home);
+    }
+    if let Ok(rest) = path.strip_prefix("~") {
+        return PathBuf::from(home).join(rest);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_tilde_handles_home_prefix_only() {
+        let home = Some(OsStr::new("/var/tmp/intermesh-home"));
+        assert_eq!(
+            expand_tilde_with_home(Path::new("~"), home),
+            PathBuf::from("/var/tmp/intermesh-home")
+        );
+        assert_eq!(
+            expand_tilde_with_home(Path::new("~/.config/intermesh/bridge.nsec"), home),
+            PathBuf::from("/var/tmp/intermesh-home/.config/intermesh/bridge.nsec")
+        );
+        assert_eq!(
+            expand_tilde_with_home(Path::new("/etc/intermesh/state.json"), home),
+            PathBuf::from("/etc/intermesh/state.json")
+        );
+        assert_eq!(
+            expand_tilde_with_home(Path::new("relative/state.json"), home),
+            PathBuf::from("relative/state.json")
+        );
+        assert_eq!(
+            expand_tilde_with_home(Path::new("~other/file"), home),
+            PathBuf::from("~other/file")
+        );
+        assert_eq!(
+            expand_tilde_with_home(Path::new("~/.config/intermesh/bridge.nsec"), None),
+            PathBuf::from("~/.config/intermesh/bridge.nsec")
+        );
+        assert_eq!(
+            expand_tilde_with_home(
+                Path::new("~/.config/intermesh/bridge.nsec"),
+                Some(OsStr::new(""))
+            ),
+            PathBuf::from("~/.config/intermesh/bridge.nsec")
+        );
+    }
 }

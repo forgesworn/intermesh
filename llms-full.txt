@@ -1,0 +1,346 @@
+# intermesh — Full AI & Operator Reference
+
+> Clean-room MIT-licensed Rust host-side daemon bridging Meshtastic, MeshCore, and Nostr (`intermesh-core`, `intermesh-nostr`, `intermesh`). Zero MQTT brokers, zero default relays/servers, zero GPL-3.0 dependencies.
+
+Repository: https://github.com/forgesworn/intermesh
+Primary mirror: Forge -> GitHub (`forgesworn/intermesh`)
+Crate version: `0.1.0` | Rust MSRV: `1.94` | Licence: `MIT`
+
+---
+
+## 1. What `intermesh` Is and Is Not
+
+`intermesh` links unmodified Meshtastic nodes, stock MeshCore companion radios, and NIP-17 Nostr clients from one static Rust binary using Tokio.
+
+**Use `intermesh` when:**
+- Bridging a local Meshtastic radio and a local MeshCore companion radio offline on one host (Mac, Raspberry Pi, or Linux box) with no internet or MQTT.
+- Exposing one local radio to a personal NIP-17 Nostr phone client via a dedicated `nsec-tree` persona key.
+- Linking two distant local meshes across countries using end-to-end NIP-44 encrypted, NIP-17 gift-wrapped Nostr DMs between `intermesh` hosts.
+- Embedding clean-room Meshtastic protobuf wire codecs, MeshCore companion codecs, EU 868 airtime accounting, or `nsec-tree` v1.5.1 primitives in Rust.
+
+**Do not use `intermesh` when:**
+- Expecting one physical LoRa radio to speak both Meshtastic and MeshCore simultaneously (they use different frequencies, bandwidths, spreading factors, and wire framing; two radios are required on a local MT <-> MC host).
+- Expecting MQTT brokering, telemetry/GPS forwarding, AI extensions, or offline LoRa Nostr event sync (out of scope in `0.1.0`).
+- Running serial connections natively on Windows (`crates/intermesh/src/stream.rs` serial opening requires Unix `termios`; TCP `host = "..."` works cross-platform).
+
+---
+
+## 2. Clean-Room & Safety Architecture
+
+- **Zero GPL contamination:** `meshtastic/protobufs` is GPL-3.0, so `intermesh` never imports `.proto` files or generated protobuf crates. Only the exact required wire field numbers are hand-encoded in `crates/intermesh-core/src/wire/meshtastic.rs`.
+- **Memory & unsafe bounds:** `intermesh-core` and `intermesh-nostr` both declare `#![forbid(unsafe_code)]`. Inside the binary crate `intermesh`, every module except `stream.rs` declares `#![forbid(unsafe_code)]`; `stream.rs` uses one `unsafe` block solely for `libc::tcgetattr`, `libc::tcsetattr`, and `libc::ioctl(fd, libc::TIOCMBIS, &dtr)`.
+- **Secret handling:** Nostr secrets are wrapped in `zeroize::Zeroizing`, rejected unless file permissions satisfy `mode & 0o077 == 0` (`0600`), and never placed inline in TOML.
+
+---
+
+## 3. CLI Grammar, Flags, and Exit Codes
+
+Binary name: `intermesh`
+
+```text
+intermesh run --config <config.toml>
+intermesh --config <config.toml>      # shorthand for run
+intermesh check --config <config.toml>
+intermesh keygen [--out <file>] [--print-nsec]
+intermesh derive --persona <name> [--index <n>] (--nsec-file <file> | --nsec-env <VAR>) [--out <file>] [--print-proof]
+intermesh --version | -V
+intermesh --help | -h
+```
+
+**Exit codes:**
+- `0`: success (`check` passed all enabled checks, `run` exited cleanly on Ctrl-C/SIGINT, or `keygen`/`derive` succeeded).
+- `1`: validation failure, file permission error, serial/TCP/relay failure in `check`, or runtime startup/shutdown error.
+- `2`: unknown command or malformed CLI arguments.
+
+**CLI behaviours to remember:**
+- `keygen --out <file>` creates missing parent directories, enforces `O_CREAT | O_EXCL` (`create_new(true)`) with Unix mode `0o600` (fails if file exists), prints `npub: npub1...`, and prints `nsec:` only if `--print-nsec` is passed (or if `--out` is omitted).
+- `derive` defaults `--index` to `0`, derives via `nsec-tree` v1.5.1, prints `master_npub:`, `persona: <name> (index <n>)`, `child_npub:`, and when `--print-proof` is set prints `nip78_proof_event: <JSON>` (a signed kind `30078` event anchored under the master root pubkey).
+- `check` runs in order: config load + `normalize_paths()` + `validate()`, `StateStore::open`, Meshtastic `probe`, MeshCore `probe` + dynamic `route.meshcore_channel < max_channels` validation, and Nostr `probe` (derives key + tests WebSocket handshake to each URL in `relays`).
+
+---
+
+## 4. Complete TOML Configuration Reference
+
+Every struct uses `#[serde(deny_unknown_fields)]`: unknown keys immediately fail parsing. At least one of `[meshtastic]`, `[meshcore]`, or `[nostr]` is required, and at least one route entry across `[[direct_routes]]` or `[[channel_routes]]` is required.
+
+Leading `~/` (or exact `~`) in `bridge.state_file` and `nostr.nsec_file` expands against `HOME`. When `HOME` is unset (such as inside `systemd` or `launchd`), use absolute paths.
+
+### `[bridge]` (optional block; defaults apply when omitted)
+
+| Field | Type | Default | Constraint |
+|---|---|---|---|
+| `state_file` | `Option<PathBuf>` | `None` | Owner-only `0600` JSON file when present on disk |
+| `max_chunks` | `usize` | `3` | `1..=10` |
+| `dedup_ttl_secs` | `u64` | `172800` | 48h default expiry |
+| `dedup_max_entries` | `usize` | `2048` | `> 0` |
+| `per_source_per_min` | `usize` | `6` | `> 0` |
+| `global_per_min` | `usize` | `20` | `> 0` |
+| `log_format` | `"text" \| "json"` | `"text"` | Lowercase enum |
+
+### `[meshtastic]` (optional block)
+
+Must set **exactly one** non-empty `serial` or `host`.
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `serial` | `Option<String>` | `None` | Opened at 115200 8N1 raw, `CLOCAL \| CREAD`, `!HUPCL`, `TIOCM_DTR` asserted |
+| `host` | `Option<String>` | `None` | TCP socket e.g. `"127.0.0.1:4403"` (`TCP_NODELAY` set) |
+| `hop_limit` | `u32` | `3` | Attached to outbound `MeshPacket` |
+| `want_ack` | `bool` | `true` | Attached to outbound `MeshPacket` |
+| `ignore_via_mqtt` | `bool` | `true` | Inbound packets with `via_mqtt == true` are dropped |
+| `send_gap_ms` | `u64` | `2500` | Minimum interval between outbound TX writes |
+| `airtime_cap_ms_per_hour` | `u64` | `180000` | `> 0`; EU 868 conservative rolling cap (ms) |
+
+### `[meshcore]` (optional block)
+
+Must set **exactly one** non-empty `serial` or `host`.
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `serial` | `Option<String>` | `None` | Opened at 115200 8N1 raw, `CLOCAL \| CREAD`, `!HUPCL`, `TIOCM_DTR` asserted |
+| `host` | `Option<String>` | `None` | TCP socket e.g. `"192.168.1.50:5000"` |
+| `send_gap_ms` | `u64` | `1500` | Minimum interval between outbound TX writes |
+| `airtime_cap_ms_per_hour` | `u64` | `180000` | `> 0`; EU 868 conservative rolling cap (ms) |
+| `app_name` | `String` | `"intermesh"` | Non-empty; sent inside `CMD_APP_START` |
+
+### `[nostr]` (optional block)
+
+Must set **exactly one** of `nsec_file` or `nsec_env`. `relays` must be non-empty.
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `nsec_env` | `Option<String>` | `None` | Non-empty env var name containing lowercase `nsec1...` |
+| `nsec_file` | `Option<PathBuf>` | `None` | Regular file with `mode & 0o077 == 0` (`0600`) |
+| `relays` | `Vec<String>` | `[]` | Each URL validated (`wss://` required unless `allow_insecure_ws = true` permits `ws://`) |
+| `allow_insecure_ws` | `bool` | `false` | Permits plain `ws://` URLs in `relays` and NIP-65 discovery |
+| `derive_persona` | `Option<String>` | `None` | If `Some(p)`, derives persona `(p, index=0)` from the provided `nsec` at startup |
+| `publish_linkage_proof` | `bool` | `false` | Requires `derive_persona` to be set; publishes kind `30078` full proof on startup |
+| `use_nip65` | `bool` | `true` | Fetches kind `10002` read relays for routed `nostr_npub` targets |
+| `publish_retries` | `usize` | `3` | `>= 1`; exponential backoff (`250ms` -> max `5s`) |
+| `since_lookback_secs` | `u64` | `300` | Effective subscription `since` subtracts `max(since_lookback_secs, 172_800)` to cover NIP-59 randomized wrap timestamps |
+
+**Common footgun:** If you generated `~/.config/intermesh/bridge.nsec` with `intermesh derive --out ...`, leave `derive_persona` commented out/unset in `[nostr]`. Setting `derive_persona` on an already derived `nsec` derives a grandchild key.
+
+### `[[direct_routes]]`
+
+Maps a single peer across 2 or 3 configured networks. When a direct message arrives from any listed sender endpoint on network X, `Router` emits outbound DMs to the other configured endpoints in that route (`origin_net` excluded).
+
+| Field | Type | Notes |
+|---|---|---|
+| `name` | `String` | Non-empty label |
+| `meshtastic_node` | `Option<String>` | Requires `[meshtastic]`; `!deadbeef` or `deadbeef` (8 lowercase hex chars) |
+| `meshcore_pubkey` | `Option<String>` | Requires `[meshcore]`; 12 or 64 lowercase hex chars (optional `mc:` accepted internally on `CanonicalId`, config accepts raw hex) |
+| `nostr_npub` | `Option<String>` | Requires `[nostr]`; `npub1...` (optional `nostr:` prefix) |
+| `prefix` | `Option<String>` | Defaults to `"[<name>] "` |
+
+Requires at least 2 of `meshtastic_node`, `meshcore_pubkey`, and `nostr_npub`.
+
+### `[[channel_routes]]`
+
+Bridges group channels between `[meshtastic]` and `[meshcore]` (both sections must be configured).
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `name` | `String` | required | Non-empty label |
+| `meshtastic_channel` | `u32` | required | Meshtastic channel index (`0..7` typically; avoid bridging default public ch 0 unintentionally) |
+| `meshcore_channel` | `u8` | required | MeshCore channel slot (`0 .. max_channels - 1` checked at preflight) |
+| `direction` | `"both" \| "mt_to_mc" \| "mc_to_mt"` | `"both"` | Unidirectional filter when needed |
+| `prefix` | `Option<String>` | `"[<name>] "` | Prepended before chunking |
+
+---
+
+## 5. Complete Copy-Pasteable Example Configurations
+
+### Mode 1: Offline Local MT <-> MC Bridge (No Nostr, No Internet)
+
+```toml
+[bridge]
+state_file = "/var/lib/intermesh/state.json"
+max_chunks = 3
+log_format = "text"
+
+[meshtastic]
+serial = "/dev/serial/by-id/usb-Silicon_Labs_CP2102-if00-port0"
+hop_limit = 3
+want_ack = true
+ignore_via_mqtt = true
+send_gap_ms = 2500
+airtime_cap_ms_per_hour = 180000
+
+[meshcore]
+serial = "/dev/serial/by-id/usb-Espressif_USB_JTAG-if00"
+send_gap_ms = 1500
+airtime_cap_ms_per_hour = 180000
+app_name = "intermesh"
+
+[[direct_routes]]
+name = "alice"
+meshtastic_node = "!20000002"
+meshcore_pubkey = "222222222222"
+prefix = "[Alice] "
+
+[[channel_routes]]
+name = "ops"
+meshtastic_channel = 1
+meshcore_channel = 1
+direction = "both"
+prefix = "[Ops] "
+```
+
+### Mode 2: Solo MeshCore Radio <-> Nostr Phone App
+
+```toml
+[bridge]
+state_file = "~/.local/state/intermesh/state.json"
+max_chunks = 3
+log_format = "json"
+
+[meshcore]
+serial = "/dev/cu.usbmodem101"
+send_gap_ms = 1500
+airtime_cap_ms_per_hour = 180000
+app_name = "intermesh"
+
+[nostr]
+nsec_file = "~/.config/intermesh/bridge.nsec"
+use_nip65 = true
+relays = ["wss://relay.example.org"]
+
+[[direct_routes]]
+name = "phone"
+meshcore_pubkey = "333333333333"
+nostr_npub = "npub1..."
+prefix = "[Me] "
+```
+
+### Mode 3: Two-Host Cross-Country Bridge (Host A MT <-> Nostr <-> Host B MC)
+
+**Host A (e.g. UK Meshtastic host, child pubkey `bridge_a_npub`):**
+
+```toml
+[bridge]
+state_file = "/var/lib/intermesh/state.json"
+log_format = "json"
+
+[meshtastic]
+serial = "/dev/ttyUSB0"
+
+[nostr]
+nsec_file = "/etc/intermesh/bridge_a.nsec"
+relays = ["wss://relay.example.org"]
+
+[[direct_routes]]
+name = "remote-peer"
+meshtastic_node = "!aaaa1111"
+nostr_npub = "<bridge_b_npub>"
+prefix = "[Remote] "
+```
+
+**Host B (e.g. US MeshCore host, child pubkey `bridge_b_npub`):**
+
+```toml
+[bridge]
+state_file = "/var/lib/intermesh/state.json"
+log_format = "json"
+
+[meshcore]
+serial = "/dev/ttyACM0"
+
+[nostr]
+nsec_file = "/etc/intermesh/bridge_b.nsec"
+relays = ["wss://relay.example.org"]
+
+[[direct_routes]]
+name = "uk-peer"
+meshcore_pubkey = "bbbbbbbbbbbb"
+nostr_npub = "<bridge_a_npub>"
+prefix = "[UK] "
+```
+
+---
+
+## 6. Wire Protocols, Routing, Chunking, Deduplication, and Airtime
+
+### Meshtastic Wire Surface (`v2.8.4` reference-only, clean-room)
+- Stream preamble: `[0x94, 0xC3]`, big-endian 16-bit payload length (`<= 512` bytes, `MAX_FRAME`).
+- Handshake: send `ToRadio { want_config_id = nonce }`; collect `FromRadio.my_info (3)`, `FromRadio.metadata (13)`, `FromRadio.queueStatus (11)`, `FromRadio.config_complete_id (7)`. Send `ToRadio.heartbeat (7)` every 60 seconds.
+- Inbound translation (`from_meshtastic_packet`):
+  - Drops if `opts.ignore_via_mqtt && packet.via_mqtt`.
+  - Drops own packets (`packet.from == self_node_num`).
+  - Accepts only `portnum == PORT_TEXT_MESSAGE_APP (1)` with non-empty valid UTF-8.
+  - `to == BROADCAST (0xFFFF_FFFF)` -> `Message::Text` (`ChannelKey::Index(packet.channel)`).
+  - `to == self_node_num` -> `Message::Direct` (`origin_msg_id = "{:08x}"(packet.id)`).
+  - Outbound `MAX_PAYLOAD = 233` bytes.
+
+### MeshCore Companion Protocol (`companion-v1.19.0`)
+- Stream framing: host sends `'<'` (`0x3C`) + LE `u16` length + payload (`MAX_FRAME = 176`); device emits `'>'` (`0x3E`) + LE `u16` length + payload.
+- Handshake: `CMD_DEVICE_QUERY (0x16)` -> `RESP_DEVICE_INFO (0x0D)` (yields `fw_ver`, `max_channels`, `version`); `CMD_APP_START (0x01)` -> `RESP_SELF_INFO (0x05)` (yields self 32-byte Ed25519 pubkey); `CMD_GET_CONTACTS (0x04)` -> contact table map `[u8; 6] -> [u8; 32]`; periodic `CMD_SYNC_NEXT_MESSAGE (0x0A)` every 10s or immediately on `PUSH_MSG_WAITING (0x83)`.
+- Inbound formats supported: legacy `RESP_CONTACT_MSG (0x07)` / `RESP_CHANNEL_MSG (0x08)` and v3 `RESP_CONTACT_MSG_V3 (0x10)` / `RESP_CHANNEL_MSG_V3 (0x11)`.
+- Inbound `origin_msg_id`: SHA-256 hex digest of domain separator (`"intermesh:mc:dm:v1"` or `"intermesh:mc:ch:v1"`), prefix/channel, LE timestamp, and UTF-8 text.
+- Outbound limits: `MAX_TEXT_BYTES = 160` bytes for DMs (`CMD_SEND_TXT_MSG 0x02`), `RECOMMENDED_CHANNEL_TEXT_BYTES = 133` bytes for channels (`CMD_SEND_CHANNEL_TXT_MSG 0x03`, which responds with `RESP_OK 0x00`). `RESP_ERR (0x01)` code `0x03` (`ERR_TABLE_FULL`) pushes message back to front of outbox with `1s` backoff.
+
+### Nostr Backbone (`intermesh-nostr`)
+- Encryption: NIP-44 v2 (`nip44_encrypt`, `nip44_decrypt`).
+- Direct messages: NIP-17 (`kind:1059` gift wrap -> `kind:13` seal -> `kind:14` rumor DM, `gift_wrap`, `unwrap_gift_wrap`). Outbound message `origin_msg_id` uses rumor/event SHA-256 ID; only DMs from matching configured `nostr_npub` routes are forwarded.
+- Sub-identities: `nsec-tree` v1.5.1 compatible (`NsecTreeRoot::from_nsec`, `HMAC-SHA256(nsec, "nsec-tree-root")`, persona derivation, plus optional NIP-78 `kind:30078` full/blind linkage proofs with tag `d = "nsec-tree:<...>"`).
+- Relay discovery: `parse_nip65_relays` extracts `(read_relays, write_relays)` from `kind:10002` events; outbound publisher dynamically spawns workers for discovered read relays of the recipient when `use_nip65 = true`.
+
+### Chunking, Deduplication, Rate Limits, and EU 868 Airtime
+- `chunk_text(text, max_bytes, max_chunks)`: returns `[text]` unmodified if `text.len() <= max_bytes`; otherwise splits on UTF-8 char boundaries (preferring ASCII whitespace in the second half of the window) and prefixes `[i/n] `. Returns `Error::ChunkLimitExceeded` if more than `max_chunks` chunks are needed.
+- `DedupCache`: keyed by `(Network, origin_msg_id)`, bounded FIFO/LRU (`max_entries`), TTL-expired against monotonic `high_water_secs` so clock rollbacks cannot reopen duplicates. Snapshotted to `state_file` before dispatching outbound actions.
+- `RateLimiter`: sliding 60s window enforcing both `per_source_per_min` (with bounded 256-source map eviction) and `global_per_min`.
+- `AirtimeLedger` (`WINDOW_MS = 3_720_000`, `DEFAULT_CAP_MS_PER_HOUR = 180_000`): clock-rollback-safe 1-minute buckets separately tracked for `meshtastic_airtime` and `meshcore_airtime`:
+  - `meshtastic_longfast_us`: SF11 / BW 250 / CR 4:5, preamble 16, 2048 us/sym base + 10% safety margin.
+  - `meshcore_eu_us`: SF8 / BW 62.5 / CR 4:8, preamble 16, `24`-byte header bound + 10% safety margin.
+
+### Persisted State Schema (`state.json`, `STATE_VERSION = 1`)
+
+```json
+{
+  "version": 1,
+  "dedup": { "high_water_secs": 0, "entries": [] },
+  "meshtastic_airtime": { "high_water_ms": 0, "buckets": [] },
+  "meshcore_airtime": { "high_water_ms": 0, "buckets": [] },
+  "last_nostr_since": null
+}
+```
+
+Writes go to `<name>.tmp.<pid>` with Unix mode `0o600`, call `sync_all()`, and atomically `rename()` over the target path. Corrupt or wrong-version state files fail fast on startup instead of silently wiping dedup/airtime history.
+
+---
+
+## 7. Public Rust API Surface
+
+### `intermesh-core`
+- Types: `Network`, `CanonicalId`, `ChannelKey`, `DirectMessage`, `TextMessage`, `Message`, `Direction`, `DirectRoute`, `ChannelRoute`, `OutboundAction`, `DropReason`, `RouteDecision`, `Router`, `DedupCache`, `DedupEntry`, `DedupSnapshot`, `AirtimeBucket`, `AirtimeLedger`, `RateLimiter`, `Error`, `WINDOW_MS`, `DEFAULT_CAP_MS_PER_HOUR`.
+- Submodules: `model`, `wire::{meshtastic, meshcore, nostr}`, `translate::{meshtastic, meshcore, nostr}`, `chunk`, `dedup`, `airtime`, `router`, `error`.
+
+### `intermesh-nostr`
+- Types & functions: `NostrError`, `NostrEvent`, `NsecTreeRoot`, `DerivedIdentity`, `LinkageProof`, `UnsignedNip78Event`, `KIND_RUMOR_DM`, `KIND_SEAL`, `KIND_GIFT_WRAP`, `KIND_NIP65_RELAYS`, `KIND_NIP78_APP_DATA`, `compute_event_id`, `sign_event`, `verify_event`, `parse_nip65_relays`, `generate_secret`, `pubkey_from_secret`, `encode_nsec`, `decode_nsec`, `create_full_proof`, `create_blind_proof`, `verify_proof`, `to_nip78_unsigned_event`, `from_nip78_event`, `nip44_encrypt`, `nip44_decrypt`, `nip44_encrypt_random`, `gift_wrap`, `gift_wrap_with_params`, `unwrap_gift_wrap`.
+
+### `intermesh`
+- Modules: `config::{Config, BridgeConfig, MeshtasticConfig, MeshcoreConfig, NostrConfig, DirectRouteConfig, ChannelRouteConfig, ChannelRoute, LogFormat, LoadedNostrIdentity, load_nostr_identity, check_owner_only_file}`, `check::{run_check, CheckReport}`, `daemon::{start, DaemonHandle}`, `state::{PersistedState, StateStore, STATE_VERSION}`, `stream`, `connectors`.
+
+---
+
+## 8. Build, Test, and Protocol Pin Verification
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+./scripts/check-protocol-pins.sh --strict
+```
+
+- `protocol-pins.toml` pins `meshcore` (`companion-v1.19.0`, MIT) and `meshtastic` (`v2.8.4`, GPL-3.0 reference-only).
+- CI runs on `ubuntu-latest` and `macos-latest` for every push/PR to `main`, plus weekly `protocol-pins` check.
+
+---
+
+## 9. Verification Status & Honest Caveats (`0.1.0`)
+
+- **Automated workspace tests:** `intermesh-core` vector tests (10), `intermesh-nostr` tests (5), `intermesh` integration E2E tests (fake TCP radios + in-process NIP-01 relay + dynamic `max_channels` + config/tilde tests), and `config` unit tests pass on Linux and macOS CI.
+- **Physical radio bench verified:**
+  - Live 3-radio bidirectional over-the-air `EU_868 LongFast` LoRa DM pass between two Meshtastic Heltec V3 radios (`2.7.26.54e0d8d`) bridged across two Macs over Nostr NIP-17/44.
+  - Live MeshCore `companion-v1.19.0` (`Heltec V4 OLED`, EU/UK Narrow `869.618 / 62.5 / SF8 / CR8`) USB handshake (`TIOCM_DTR`), DM transmit (`packets.tx`), and restart deduplication.
+- **Pending physical check:** Over-the-air MeshCore peer reception requires a second physical MeshCore radio.

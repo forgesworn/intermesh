@@ -29,7 +29,7 @@ cargo build --release --locked
 ./target/release/intermesh run --config examples/local-mt-mc.toml
 ```
 
-See [docs/SETUP-GUIDE.md](docs/SETUP-GUIDE.md), [examples/local-mt-mc.toml](examples/local-mt-mc.toml), and [examples/cross-country-nostr.toml](examples/cross-country-nostr.toml) for full configuration and service units (`deploy/`).
+See [docs/SETUP-GUIDE.md](docs/SETUP-GUIDE.md), [llms.txt](llms.txt), [llms-full.txt](llms-full.txt), [examples/local-mt-mc.toml](examples/local-mt-mc.toml), [examples/cross-country-nostr.toml](examples/cross-country-nostr.toml), and [examples/meshcore-nostr.toml](examples/meshcore-nostr.toml) for configuration, AI/operator references, and service units (`deploy/`).
 
 ## CLI commands
 

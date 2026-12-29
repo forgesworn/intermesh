@@ -1,0 +1,72 @@
+# intermesh
+
+> Clean-room MIT-licensed Rust bridge connecting stock Meshtastic radios, MeshCore companions, and NIP-17 Nostr direct messages from one static binary with zero MQTT brokers and zero default servers.
+
+Needs: Rust 1.94+ to build from source, Unix host (`termios` serial or TCP links to local radios), and explicit `wss://` relay URLs only when `[nostr]` is configured. No MQTT, no account, no money, no default servers.
+
+Full AI and operator reference with wire protocol layouts, complete TOML schema, Rust crate APIs, copy-pasteable configs, and troubleshooting: `llms-full.txt` (shipped in this repository at https://github.com/forgesworn/intermesh/blob/main/llms-full.txt).
+
+## ForgeSworn ecosystem
+
+- [ForgeSworn library guide](https://forgesworn.dev/llms.txt): Find related libraries, tools, and integration guides by task and runtime.
+- [ForgeSworn on GitHub](https://github.com/forgesworn): Browse the organisation's public repositories.
+- [Project source](https://github.com/forgesworn/intermesh): Canonical source repository, documentation, and releases.
+
+## Deployment modes
+
+1. **Offline local radio bridge (`[meshtastic]` + `[meshcore]`):** Attach one Meshtastic radio and one MeshCore companion radio to a single Mac, Raspberry Pi, or Linux host. Bridges 1:1 DMs (`[[direct_routes]]`) and private channels (`[[channel_routes]]`) directly over LoRa with no `[nostr]` block and no internet connection.
+2. **Solo radio to Nostr phone app (`[meshtastic]` or `[meshcore]` + `[nostr]`):** Message a home radio from any NIP-17 client using an `nsec-tree` persona sub-identity.
+3. **Cross-country Mesh <-> Nostr <-> Mesh:** Two `intermesh` hosts bridge distant local meshes using NIP-44 encrypted NIP-17 gift wraps (`kind:1059`) between their derived `npub` identities.
+
+## Build and CLI
+
+```sh
+cargo build --release --locked
+./target/release/intermesh --version
+```
+
+| Command | Purpose |
+|---|---|
+| `intermesh run --config <path>` | Start daemon with persistent dedup and airtime state (also `--config <path>` / `-c <path>`) |
+| `intermesh check --config <path>` | Validate TOML, `0600` file permissions, radio handshakes, `max_channels`, and Nostr relays |
+| `intermesh keygen [--out <file>] [--print-nsec]` | Generate a fresh secp256k1 Nostr keypair (`0600` when `--out` is set) |
+| `intermesh derive --persona <name> [--index <n>] (--nsec-file <f> \| --nsec-env <V>) [--out <f>] [--print-proof]` | Derive an `nsec-tree` v1.5.1 persona key and optional signed kind `30078` linkage proof |
+| `intermesh --version` / `intermesh --help` | Print version or CLI usage |
+
+Exit codes: `0` success, `1` config/startup/check error, `2` CLI argument usage error.
+
+## Configuration summary
+
+TOML config uses `#[serde(deny_unknown_fields)]` across every section:
+
+- `[bridge]`: `state_file` (atomic `0600` JSON), `max_chunks` (`3`, `1..=10`), `dedup_ttl_secs` (`172800`), `dedup_max_entries` (`2048`), `per_source_per_min` (`6`), `global_per_min` (`20`), `log_format` (`"text"` or `"json"`).
+- `[meshtastic]` (optional): exactly one of `serial` or `host` (`127.0.0.1:4403`), `hop_limit` (`3`), `want_ack` (`true`), `ignore_via_mqtt` (`true`), `send_gap_ms` (`2500`), `airtime_cap_ms_per_hour` (`180000`).
+- `[meshcore]` (optional): exactly one of `serial` or `host`, `send_gap_ms` (`1500`), `airtime_cap_ms_per_hour` (`180000`), `app_name` (`"intermesh"`).
+- `[nostr]` (optional): exactly one of `nsec_file` (`0600`) or `nsec_env`, explicit `relays = ["wss://..."]`, `allow_insecure_ws` (`false`), `derive_persona` (omit if `nsec_file` already holds derived `bridge.nsec`), `publish_linkage_proof` (`false`), `use_nip65` (`true`), `publish_retries` (`3`), `since_lookback_secs` (`300`, floored to `172800` internally for NIP-59 jitter).
+- Routes: at least one `[[direct_routes]]` (2+ endpoints among `meshtastic_node`, `meshcore_pubkey`, `nostr_npub`) or `[[channel_routes]]` (requires both `[meshtastic]` and `[meshcore]`).
+
+Leading `~/` in `bridge.state_file` and `nostr.nsec_file` expands against `HOME`; always use absolute paths inside `systemd` or `launchd` units.
+
+## Workspace crates
+
+- `intermesh-core`: `#![forbid(unsafe_code)]` canonical IDs, clean-room Meshtastic protobuf and `0x94 0xC3` framing, MeshCore `<`/`>` binary codecs (`companion-v1.19.0`), rolling EU 868 airtime ledger, bounded dedup cache, UTF-8 chunker, and dual-mode router.
+- `intermesh-nostr`: `#![forbid(unsafe_code)]` `nsec-tree` v1.5.1 derivation, NIP-78 linkage proofs, NIP-44 v2, NIP-17 gift wrap/unwrap, NIP-01 signing, and NIP-65 relay list parsing.
+- `intermesh`: binary CLI, TOML validator, preflight checker (`intermesh check`), Unix serial/TCP stream driver, `0600` atomic JSON persistence, and async connectors.
+
+## Critical operational notes
+
+- Two physical radios are required to bridge Meshtastic and MeshCore locally because their LoRa modem presets differ (e.g. EU `869.525 MHz / 250 kHz / SF11` vs MeshCore EU/UK Narrow `869.618 MHz / 62.5 kHz / SF8 / CR8`).
+- Heltec V4 boards have an external PA: keep MeshCore `tx_power <= 10` dBm, and run a hardware reset (`esptool --after watchdog-reset`) after changing LoRa params to clear `ERR_EVENT_STARTRX_TIMEOUT`.
+- Outbound MeshCore DMs require the peer contact to exist in companion memory (`intermesh check` prints `contacts=N`).
+- When re-flashing Meshtastic nodes (v2.5+ PKI), clear stale cached keys (`meshtastic --remove-node !<id>`) on peers before expecting DMs/ACKs.
+- Verification scope: 23+ automated tests (`vectors`, `nostr_tests`, `e2e`) pass on Linux and macOS CI; live 3-radio OTA bidirectional Meshtastic RF (`2.7.26`) and live MeshCore `v1.19.0` USB handshake/TX/restart-dedup passed on physical hardware; OTA MeshCore peer RX awaits a second MeshCore radio.
+
+## Documentation and examples
+
+- [README.md](https://github.com/forgesworn/intermesh/blob/main/README.md): Project overview, deployment modes, and build checks.
+- [docs/SETUP-GUIDE.md](https://github.com/forgesworn/intermesh/blob/main/docs/SETUP-GUIDE.md): Full operator manual, hardware preparation, service units, and troubleshooting table.
+- [examples/local-mt-mc.toml](https://github.com/forgesworn/intermesh/blob/main/examples/local-mt-mc.toml): Offline local Meshtastic <-> MeshCore config.
+- [examples/cross-country-nostr.toml](https://github.com/forgesworn/intermesh/blob/main/examples/cross-country-nostr.toml): Meshtastic <-> Nostr NIP-17 config.
+- [examples/meshcore-nostr.toml](https://github.com/forgesworn/intermesh/blob/main/examples/meshcore-nostr.toml): MeshCore <-> Nostr NIP-17 config.
+- [protocol-pins.toml](https://github.com/forgesworn/intermesh/blob/main/protocol-pins.toml): Tracked upstream wire protocol pins (`companion-v1.19.0` MIT, `v2.8.4` reference-only).
+- [llms-full.txt](https://github.com/forgesworn/intermesh/blob/main/llms-full.txt): Complete self-contained AI reference.

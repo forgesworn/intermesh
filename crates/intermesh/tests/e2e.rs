@@ -29,7 +29,7 @@ use intermesh_core::wire::meshtastic::{
 };
 use intermesh_core::wire::nostr::encode_npub;
 use intermesh_nostr::event::{NostrEvent, KIND_GIFT_WRAP};
-use intermesh_nostr::identity::{encode_nsec, pubkey_from_secret, NsecTreeRoot};
+use intermesh_nostr::identity::{encode_nsec, generate_secret, pubkey_from_secret, NsecTreeRoot};
 use intermesh_nostr::nip17::{gift_wrap, unwrap_gift_wrap};
 
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1401,4 +1401,60 @@ meshcore_channel = 1
         bad_stdout.contains("max_channels=1"),
         "stdout: {bad_stdout}"
     );
+}
+
+#[tokio::test]
+async fn e2e_shipped_examples_and_tilde_expansion_validate() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let local_mt_mc = fs::read_to_string(repo_root.join("examples/local-mt-mc.toml"))
+        .expect("read examples/local-mt-mc.toml");
+    Config::from_toml_str(&local_mt_mc).expect("examples/local-mt-mc.toml should validate");
+
+    let tmp = TempDir::new("examples-tilde");
+    let config_dir = tmp.path().join(".config/intermesh");
+    fs::create_dir_all(&config_dir).expect("create .config/intermesh");
+    let nsec_path = config_dir.join("bridge.nsec");
+    let nsec = encode_nsec(&generate_secret());
+    fs::write(&nsec_path, format!("{}\n", *nsec)).expect("write bridge.nsec");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&nsec_path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    }
+
+    let bin = env!("CARGO_BIN_EXE_intermesh");
+    for (name, rel_path) in [
+        ("cross-country-nostr", "examples/cross-country-nostr.toml"),
+        ("meshcore-nostr", "examples/meshcore-nostr.toml"),
+    ] {
+        let raw = fs::read_to_string(repo_root.join(rel_path)).expect("read example");
+        let cfg_path = tmp.path().join(format!("{name}.toml"));
+        fs::write(&cfg_path, raw).expect("write copied example");
+
+        let home = tmp.path().to_path_buf();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(bin)
+                .args(["check", "--config"])
+                .arg(&cfg_path)
+                .env("HOME", &home)
+                .output()
+                .expect("run intermesh check")
+        })
+        .await
+        .unwrap();
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("[PASS] config: valid"),
+            "{name} stdout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("[PASS] state: ready"),
+            "{name} stdout:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("cannot be accessed") && !stdout.contains("too open"),
+            "{name} unexpectedly failed nsec permissions/tilde check:\n{stdout}"
+        );
+    }
 }

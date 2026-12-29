@@ -1,0 +1,41 @@
+# Example Wave 2 configuration: bridge a local MeshCore companion radio to a
+# Nostr identity (any NIP-17 Nostr client or a remote intermesh bridge host).
+#
+# Generate a root key and derive a dedicated bridge sub-identity first:
+#   intermesh keygen --out ~/.config/intermesh/root.nsec
+#   intermesh derive --persona intermesh --nsec-file ~/.config/intermesh/root.nsec \
+#     --out ~/.config/intermesh/bridge.nsec --print-proof
+#
+# Copy ONLY bridge.nsec (chmod 600) onto an always-on radio host.
+
+[bridge]
+# Leading "~/" expands against $HOME; use absolute paths under systemd or launchd.
+state_file = "~/.local/state/intermesh/state.json"
+max_chunks = 3
+dedup_ttl_secs = 172800
+log_format = "json"
+
+[meshcore]
+serial = "/dev/cu.usbmodem101"
+# Or use companion Wi-Fi TCP: host = "192.168.1.50:5000"
+send_gap_ms = 1500
+airtime_cap_ms_per_hour = 180000
+app_name = "intermesh"
+
+[nostr]
+# Reference an owner-only (0600) nsec file or nsec_env (never put secrets inline).
+# When using pre-derived bridge.nsec, omit derive_persona so the key is not derived twice.
+nsec_file = "~/.config/intermesh/bridge.nsec"
+# Optional on trusted hosts that supply root.nsec directly and derive in memory:
+# derive_persona = "intermesh"
+# publish_linkage_proof = true
+use_nip65 = true
+# Configure your own relays explicitly; intermesh has zero default relays.
+relays = ["wss://relay.example.org"]
+
+[[direct_routes]]
+name = "friend"
+# 12 or 64 lowercase hex chars; peer contact must exist in MeshCore companion memory for outbound DMs.
+meshcore_pubkey = "333333333333"
+nostr_npub = "npub13sp7q3awvrqpa9p2svm7w8ghudghlnrraekwl7qh8w7j8747vjwskvzy2u"
+prefix = "[Friend] "
