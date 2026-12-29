@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 readme = "../../README.md"
 description = "NIP-01, NIP-17, NIP-44 v2, NIP-65, NIP-78, and nsec-tree identity primitives for intermesh"
 
