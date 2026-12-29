@@ -26,16 +26,16 @@ pub fn meshtastic_charged_ms(payload_bytes: usize) -> u64 {
     (meshtastic_longfast_us(payload_bytes) * 11).div_ceil(10_000)
 }
 
-/// Conservative MeshCore EU preset (SF8 / BW62.5 / CR4:5, preamble 16) airtime in microseconds.
+/// Conservative MeshCore EU/UK Narrow preset (SF8 / BW62.5 / CR4:8, preamble 16) airtime in microseconds.
 ///
 /// Uses `T_sym = 2^8 / 62.5e3 = 4.096 ms` (4096 us), explicit header, CRC, LDRO off (4 bits/sym
-/// before 4/5 coding), and a conservative 24-byte header overhead for path + MAC + framing.
+/// before 4/8 coding), and a conservative 24-byte header overhead for path + MAC + framing.
 #[must_use]
 pub fn meshcore_eu_us(payload_bytes: usize) -> u64 {
     let clamped = payload_bytes.min(176);
     let phy = 24 + clamped as u64;
-    // 8*phy + 28 header/CRC bits - 4*SF (32) + 20; simplified conservatively via 4*SF bits per payload block:
-    let data_symbols = (8 * phy).div_ceil(32) * 5;
+    // 8*phy bits encoded at CR 4/8; conservative upper bound:
+    let data_symbols = (8 * phy).div_ceil(32) * 8;
     let preamble_and_header_quarter_syms = 81; // (16 + 4.25) * 4 = 81 quarter-symbols
     (preamble_and_header_quarter_syms + 4 * data_symbols) * 1024
 }

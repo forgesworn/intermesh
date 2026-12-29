@@ -99,12 +99,16 @@ mod serial {
             }
             libc::cfmakeraw(&mut t);
             libc::cfsetspeed(&mut t, libc::B115200);
-            t.c_cflag |= libc::CLOCAL | libc::CREAD;
+            t.c_cflag = (t.c_cflag | libc::CLOCAL | libc::CREAD) & !libc::HUPCL;
             t.c_cc[libc::VMIN] = 0;
             t.c_cc[libc::VTIME] = 5;
             if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // Assert DTR without toggling RTS so native ESP32-S3 USB-Serial/JTAG
+            // boards answer cleanly while CP2102 bridges avoid auto-reset.
+            let dtr: libc::c_int = libc::TIOCM_DTR;
+            let _ = libc::ioctl(fd, libc::TIOCMBIS, &dtr);
             libc::tcflush(fd, libc::TCIOFLUSH);
         }
         Ok(f)

@@ -1268,7 +1268,7 @@ async fn e2e_airtime_cap_and_chunk_limit_flood_protection() {
     let mt = FakeMeshtastic::start(mt_self).await;
     let mc = FakeMeshCore::start(mc_self, vec![(alice_mc, "Alice".into())]).await;
 
-    // Tight MeshCore airtime cap (~723ms per 88-byte DM) allows 1 DM and blocks the 2nd.
+    // Tight MeshCore airtime cap (~1101ms per 88-byte DM at EU/UK Narrow CR 4/8) allows 1 DM and blocks the 2nd.
     let toml_cfg = format!(
         r#"
 [bridge]
@@ -1283,7 +1283,7 @@ send_gap_ms = 10
 [meshcore]
 host = {:?}
 send_gap_ms = 10
-airtime_cap_ms_per_hour = 900
+airtime_cap_ms_per_hour = 1400
 
 [[direct_routes]]
 name = "alice"

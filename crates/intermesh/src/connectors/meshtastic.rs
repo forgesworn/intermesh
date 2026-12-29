@@ -258,6 +258,20 @@ async fn run_session(
                 outbox.push_front(item);
                 return;
             }
+            match &item {
+                MeshtasticOutbound::Dm { to, .. } => log_event(
+                    log_fmt,
+                    "info",
+                    "meshtastic_dm_sent",
+                    &format!("to=!{to:08x} id={pkt_id:#010x}"),
+                ),
+                MeshtasticOutbound::Channel { channel, .. } => log_event(
+                    log_fmt,
+                    "info",
+                    "meshtastic_channel_sent",
+                    &format!("ch={channel} id={pkt_id:#010x}"),
+                ),
+            }
             if let Some(free) = queue_free.as_mut() {
                 *free = free.saturating_sub(1);
             }

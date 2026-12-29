@@ -12,12 +12,13 @@ A clean-room, MIT-licensed Rust bridge between **Meshtastic**, **MeshCore**, and
 
 ## Current status and verification scope
 
-- **Implemented and verified against scripted TCP fake radios and an in-process NIP-01 relay:**
+- **Implemented and verified against scripted TCP fake radios, an in-process NIP-01 relay, and physical LoRa radio hardware:**
   - Clean-room Meshtastic protobuf wire codecs and `0x94 0xC3` stream framing (`intermesh-core`).
   - MeshCore companion v1/v3 binary framing and codecs aligned with firmware `companion-v1.19.0` (`intermesh-core`).
   - `nsec-tree` v1.5.1 deterministic sub-identity derivation, NIP-78 linkage proofs, NIP-44 v2 encryption, NIP-17 gift wraps, and NIP-65 relay parsing (`intermesh-nostr`).
   - Async `tokio` serial/TCP connectors, rolling EU 868 airtime ledger, atomic owner-only state persistence (`0600`), `intermesh check` preflight diagnostics, and `keygen`/`derive` CLI subcommands (`intermesh`).
-- **Pending:** physical dual-Heltec RF acceptance testing on live radio hardware.
+  - Physical bench verification: bidirectional over-the-air `EU_868 LongFast` RF DM bridging on Meshtastic (`2.7.26.54e0d8d`), live MeshCore `companion-v1.19.0` (`Heltec V4 OLED`) USB handshake, RF transmit, and persisted restart deduplication across two hosts over NIP-17/44.
+- **Pending:** over-the-air MeshCore peer RF reception (awaits a second physical MeshCore radio).
 
 ## Quickstart
 
