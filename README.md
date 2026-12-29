@@ -83,9 +83,8 @@ See [docs/SETUP-GUIDE.md](docs/SETUP-GUIDE.md) for full hardware setup (Linux `/
 ## Current verification scope
 
 - **Automated workspace & security checks:** `33` workspace tests (`11` core vector, `2` core robustness fuzz tests, `6` Nostr/identity tests, `13` E2E tests, `1` config unit test) and `4` doc-tests pass on Linux and macOS CI alongside `cargo audit` (0 advisories) and `cargo deny check`.
-- **Offline Mode 1 single-host RF bench pass (verified on real radios):** `host-a` `!11223344` -> over-the-air `EU_868 LongFast` LoRa DM -> `host-b` `!55667788` -> offline `intermesh` daemon -> `host-b` `intermesh-mc` (`Heltec V4 OLED`, `v1.19.0`) RF TX (`packets_tx` incremented, `status --json` dedup/airtime recorded, `SIGTERM` clean flush).
-- **Cross-host NIP-17 RF bench pass:** live 3-radio bidirectional `EU_868 LongFast` LoRa DM bridging across two Macs over Nostr NIP-17/44 plus persisted restart deduplication.
-- **Pending physical check:** over-the-air MeshCore peer RF reception awaits a second physical MeshCore radio.
+- **Offline Mode 1 4-radio bidirectional RF bench pass (verified on real radios):** live end-to-end LoRa RF bridging across two physical Meshtastic radios (`!11223344` <-> `!55667788`, `EU_868 LongFast` `869.525 MHz`) and two physical MeshCore `Heltec V4 OLED` (`v1.19.0`) radios (`intermesh-mc` <-> `intermesh-mc-peer`, `EU/UK Narrow` `869.618 MHz`) with zero Nostr and zero internet (`[bench] mc2mt-ota-v021` received on Meshtastic at `SNR +5.0 dB / RSSI -22 dBm`; `[bench] mt2mc-ota-v021` received on MeshCore at `SNR +14.25 dB` with `meshcore_send_confirmed` delivery confirmation, persisted dedup/airtime in `status --json`, and clean `SIGTERM` flush).
+- **Cross-host NIP-17 RF bench pass:** live bidirectional `EU_868 LongFast` LoRa DM bridging across two hosts over Nostr NIP-17/44 plus persisted restart deduplication.
 
 ## Build, test, and supply-chain checks
 

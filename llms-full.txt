@@ -373,6 +373,7 @@ cargo deny check advisories licenses bans sources
 
 - **Automated workspace tests:** `intermesh-core` vector tests (11) + robustness fuzz tests (2), `intermesh-nostr` tests (6), `intermesh` E2E + CLI/KithMoot/NIP-42 tests (13) + unit test (1), and doc-tests (4) pass on Linux and macOS CI (`cargo audit` 0 advisories; `cargo deny check` passing).
 - **Physical radio bench verified:**
-  - Live **offline single-host Mode 1** RF bridge: `host-a` `!11223344` -> `EU_868 LongFast` LoRa DM -> `host-b` `!55667788` -> `intermesh 0.2.0` -> `host-b` `intermesh-mc` RF TX (`packets_tx` incremented, `status --json` dedup/airtime recorded, `SIGTERM` clean flush).
-  - Live 3-radio bidirectional `EU_868 LongFast` LoRa DM pass across two Macs over Nostr NIP-17/44, plus MeshCore `companion-v1.19.0` USB handshake and restart deduplication.
-- **Pending physical check:** Over-the-air MeshCore peer reception requires a second physical MeshCore radio.
+  - Live **4-radio offline Mode 1 bidirectional** RF bridge (`0.2.1`): two physical Meshtastic radios (`!11223344` <-> `!55667788`, `EU_868 LongFast` `869.525 MHz`) bridged offline to two physical MeshCore `Heltec V4 OLED` (`v1.19.0`) radios (`intermesh-mc` <-> `intermesh-mc-peer`, `EU/UK Narrow` `869.618 MHz`) with zero Nostr and zero internet:
+    - MeshCore -> Meshtastic: `[bench] mc2mt-ota-v021` delivered over LoRa and received by `!11223344` at `SNR +5.0 dB / RSSI -22 dBm`.
+    - Meshtastic -> MeshCore: `[bench] mt2mc-ota-v021` delivered over LoRa and received by `intermesh-mc-peer` at `SNR +14.25 dB` (`meshcore_send_confirmed` `trip_ms=1017`), with persisted dedup/airtime in `status --json` and clean `SIGTERM` flush.
+  - Live bidirectional `EU_868 LongFast` LoRa DM pass across two hosts over Nostr NIP-17/44, plus MeshCore `companion-v1.19.0` USB handshake and restart deduplication.
