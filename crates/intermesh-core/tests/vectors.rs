@@ -841,7 +841,7 @@ fn dedup_cache_enforces_ttl_capacity_and_snapshot_restore() {
     assert!(!cache.contains(Network::Meshtastic, "msg1", 1030));
 
     let snap = cache.snapshot();
-    // Restoring at clock rollback still honours high_water_secs and keeps m2/m3.
+    // Restoring at clock rollback still honours high_water_secs and keeps msg2/msg3.
     let mut restored = DedupCache::from_snapshot(snap.clone(), 60, 2, 10);
     assert!(restored.contains(Network::MeshCore, "msg2", 10));
     assert!(!restored.check_and_insert(Network::Nostr, "msg3", 1040));

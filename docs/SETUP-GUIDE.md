@@ -143,7 +143,7 @@ Expected passing output looks like:
 [PASS] config: valid (/home/user/.config/intermesh/local.toml)
 [PASS] state: ready (/var/lib/intermesh/state.json)
 [PASS] meshtastic: node !10000001 fw=2.7.26
-[PASS] meshcore: name='intermesh-mc' prefix=deadbeef0001 fw=Some(8) ver=v1.19.0 max_channels=8 contacts=1
+[PASS] meshcore: name='intermesh-mc' prefix=aabbccddeeff fw=Some(14) ver=v1.19.0-a292187 max_channels=40 contacts=1
 ```
 
 Notice that `intermesh check` dynamically validates every `channel_routes.meshcore_channel` against `max_channels` reported by `RESP_DEVICE_INFO` (firmware builds vary between 1, 8, and 40 slots).
@@ -332,4 +332,4 @@ tail -f /tmp/intermesh.out.log /tmp/intermesh.err.log
 - **Plaintext boundary on the bridge host:** The host running `intermesh` decrypts incoming NIP-17 gift wraps and writes text to local radio streams (and vice versa). Protect the bridge host accordingly.
 - **Nostr hop privacy and NIP-42:** Internet hops use NIP-44 v2 encryption inside NIP-17 gift wraps (`kind:1059`). Only enable `allow_nip42_auth = true` for private relays you trust (such as your own **Wok** relay). For ForgeSworn KithMoot room bridging, see [docs/FORGESWORN-ECOSYSTEM.md](FORGESWORN-ECOSYSTEM.md).
 - **TOML `[nostr]` `allow_nip42_auth` and `[kithmoot]` / `[[kithmoot_routes]]`:** See [examples/wok-private-relay.toml](../examples/wok-private-relay.toml), [examples/kithmoot-room-bridge.toml](../examples/kithmoot-room-bridge.toml), and `llms-full.txt` for all fields.
-- **Verification scope (`v0.2.0`):** Automated unit, vector, doc-test, robustness (`robustness.rs`), and E2E suites cover codecs, routing, airtime/dedup state, `SIGTERM`, `Wok` NIP-42 `AUTH`, `KithMoot` `stdio` bridging, and mock-radio/NIP-01 sessions across Linux and macOS. Physical hardware bench runs verified both live offline single-host Mode 1 LoRa bridging (`host-a` `!11223344` -> `EU_868 LongFast` RF -> `host-b` `!55667788` -> `host-b` `intermesh-mc` RF TX + `status --json` + `SIGTERM` state flush) and cross-host NIP-17/44 bridging with restart deduplication; over-the-air MeshCore peer reception remains pending a second MeshCore radio.
+- **Verification scope (`v0.2.2`):** Automated unit, vector, doc-test, robustness (`robustness.rs`), and E2E suites cover codecs, routing, airtime/dedup state, `SIGTERM`, `Wok` NIP-42 `AUTH`, `KithMoot` `stdio` bridging, and mock-radio/NIP-01 sessions across Linux and macOS. Physical hardware bench runs verified both live 4-radio offline Mode 1 bidirectional LoRa bridging across two physical Meshtastic radios (`EU_868 LongFast`) and two physical MeshCore `Heltec V4 OLED` (`v1.19.0`, `EU/UK Narrow`) radios (`meshcore_send_confirmed`, `status --json` dedup/airtime, `SIGTERM` state flush) and cross-host NIP-17/44 bridging with restart deduplication.

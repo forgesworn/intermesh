@@ -2,6 +2,12 @@
 
 All notable changes to `intermesh` are recorded in this file.
 
+## [0.2.2] - 2026-12-29
+
+### Fixed
+- Replaced bench radio identifiers and host names across documentation and synthetic test vectors with generic examples.
+- Recorded the verified 4-radio offline Mode 1 bidirectional LoRa RF bridging results across `README.md`, `docs/SETUP-GUIDE.md`, `llms.txt`, and `llms-full.txt`.
+
 ## [0.2.1] - 2026-12-29
 
 ### Security

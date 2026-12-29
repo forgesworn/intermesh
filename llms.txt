@@ -62,7 +62,7 @@ Leading `~/` in `bridge.state_file`, `nostr.nsec_file`, `kithmoot.link_file`, an
 - Two physical radios are required to bridge Meshtastic and MeshCore locally because their LoRa modem presets differ.
 - Heltec V4 boards have an external PA: keep MeshCore `tx_power <= 10` dBm, and run a hardware reset (`esptool --after watchdog-reset`) after changing LoRa params.
 - Enable `allow_nip42_auth = true` only on trusted/self-hosted relays (such as Wok).
-- Verification scope: 37 automated checks (33 workspace tests + 4 doc-tests) pass alongside `cargo audit`, `cargo deny check`, and `./scripts/check-licences.sh` on Linux and macOS; live 4-radio offline Mode 1 bidirectional LoRa bridging (`!11223344` <-> `!55667788` on `EU_868 LongFast` <-> `intermesh-mc` <-> `intermesh-mc-peer` on `EU/UK Narrow` with verified TX/RX in both directions, `meshcore_send_confirmed`, and clean `SIGTERM` flush) and cross-host NIP-17 bridging verified on physical radios.
+- Verification scope: 37 automated checks (33 workspace tests + 4 doc-tests) pass alongside `cargo audit`, `cargo deny check`, and `./scripts/check-licences.sh` on Linux and macOS; live 4-radio offline Mode 1 bidirectional LoRa bridging (two Meshtastic radios on `EU_868 LongFast` <-> two `Heltec V4 OLED` MeshCore `v1.19.0` radios on `EU/UK Narrow` with verified TX/RX in both directions, `meshcore_send_confirmed`, and clean `SIGTERM` flush) and cross-host NIP-17 bridging verified on physical radios.
 
 ## Author, support, and licence
 
