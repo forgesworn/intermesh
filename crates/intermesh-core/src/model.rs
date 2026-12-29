@@ -6,6 +6,7 @@ use crate::wire::nostr::{decode_npub, encode_npub};
 
 /// Supported networks bridged by `intermesh`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Network {
     Meshtastic,
     MeshCore,

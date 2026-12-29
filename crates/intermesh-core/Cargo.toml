@@ -6,8 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Hardware-free canonical model, clean-room wire codecs, and pure translators for Meshtastic, MeshCore, and Nostr"
+description = "Hardware-free canonical model, clean-room wire codecs, airtime/dedup, and router for Meshtastic, MeshCore, and Nostr"
+
+[features]
+default = []
+serde = ["dep:serde"]
 
 [dependencies]
 bech32 = "0.12"
+serde = { version = "1", features = ["derive"], optional = true }
 sha2 = { version = "0.10", default-features = false }

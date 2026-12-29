@@ -1,0 +1,522 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::Deserialize;
+use zeroize::Zeroizing;
+
+use intermesh_core::airtime::DEFAULT_CAP_MS_PER_HOUR;
+use intermesh_core::model::CanonicalId;
+use intermesh_core::router::{ChannelRoute, DirectRoute, Direction};
+use intermesh_core::wire::nostr::{decode_npub, encode_npub};
+use intermesh_nostr::event::{is_allowed_relay_url, sign_event, NostrEvent};
+use intermesh_nostr::identity::{
+    create_full_proof, decode_nsec, pubkey_from_secret, to_nip78_unsigned_event, NsecTreeRoot,
+};
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub bridge: BridgeConfig,
+    pub meshtastic: Option<MeshtasticConfig>,
+    pub meshcore: Option<MeshcoreConfig>,
+    pub nostr: Option<NostrConfig>,
+    pub direct_routes: Vec<DirectRouteConfig>,
+    pub channel_routes: Vec<ChannelRouteConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BridgeConfig {
+    pub state_file: Option<PathBuf>,
+    pub max_chunks: usize,
+    pub dedup_ttl_secs: u64,
+    pub dedup_max_entries: usize,
+    pub per_source_per_min: usize,
+    pub global_per_min: usize,
+    pub log_format: LogFormat,
+}
+
+impl Default for BridgeConfig {
+    fn default() -> Self {
+        Self {
+            state_file: None,
+            max_chunks: 3,
+            dedup_ttl_secs: 172_800,
+            dedup_max_entries: 2048,
+            per_source_per_min: 6,
+            global_per_min: 20,
+            log_format: LogFormat::Text,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeshtasticConfig {
+    pub serial: Option<String>,
+    pub host: Option<String>,
+    pub hop_limit: u32,
+    pub want_ack: bool,
+    pub ignore_via_mqtt: bool,
+    pub send_gap_ms: u64,
+    pub airtime_cap_ms_per_hour: u64,
+}
+
+impl Default for MeshtasticConfig {
+    fn default() -> Self {
+        Self {
+            serial: None,
+            host: None,
+            hop_limit: 3,
+            want_ack: true,
+            ignore_via_mqtt: true,
+            send_gap_ms: 2500,
+            airtime_cap_ms_per_hour: DEFAULT_CAP_MS_PER_HOUR,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeshcoreConfig {
+    pub serial: Option<String>,
+    pub host: Option<String>,
+    pub send_gap_ms: u64,
+    pub airtime_cap_ms_per_hour: u64,
+    pub app_name: String,
+}
+
+impl Default for MeshcoreConfig {
+    fn default() -> Self {
+        Self {
+            serial: None,
+            host: None,
+            send_gap_ms: 1500,
+            airtime_cap_ms_per_hour: DEFAULT_CAP_MS_PER_HOUR,
+            app_name: "intermesh".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NostrConfig {
+    pub nsec_env: Option<String>,
+    pub nsec_file: Option<PathBuf>,
+    pub relays: Vec<String>,
+    pub allow_insecure_ws: bool,
+    pub derive_persona: Option<String>,
+    pub publish_linkage_proof: bool,
+    pub use_nip65: bool,
+    pub publish_retries: usize,
+    pub since_lookback_secs: u64,
+}
+
+impl Default for NostrConfig {
+    fn default() -> Self {
+        Self {
+            nsec_env: None,
+            nsec_file: None,
+            relays: Vec::new(),
+            allow_insecure_ws: false,
+            derive_persona: None,
+            publish_linkage_proof: false,
+            use_nip65: true,
+            publish_retries: 3,
+            since_lookback_secs: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectRouteConfig {
+    pub name: String,
+    pub meshtastic_node: Option<String>,
+    pub meshcore_pubkey: Option<String>,
+    pub nostr_npub: Option<String>,
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectionConfig {
+    #[default]
+    Both,
+    MtToMc,
+    McToMt,
+}
+
+impl From<DirectionConfig> for Direction {
+    fn from(d: DirectionConfig) -> Self {
+        match d {
+            DirectionConfig::Both => Direction::Both,
+            DirectionConfig::MtToMc => Direction::MtToMc,
+            DirectionConfig::McToMt => Direction::McToMt,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelRouteConfig {
+    pub name: String,
+    pub meshtastic_channel: u32,
+    pub meshcore_channel: u8,
+    #[serde(default)]
+    pub direction: DirectionConfig,
+    pub prefix: Option<String>,
+}
+
+/// Loaded Nostr signing material and optional NIP-78 linkage proof.
+pub struct LoadedNostrIdentity {
+    pub secret_key: Zeroizing<[u8; 32]>,
+    pub public_key: [u8; 32],
+    pub npub: String,
+    pub linkage_proof_event: Option<NostrEvent>,
+}
+
+impl Config {
+    pub fn from_toml_str(s: &str) -> Result<Self, String> {
+        let cfg: Self = toml::from_str(s).map_err(|e| format!("invalid TOML config: {e}"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn load_file(path: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read config '{}': {e}", path.display()))?;
+        Self::from_toml_str(&text)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.meshtastic.is_none() && self.meshcore.is_none() && self.nostr.is_none() {
+            return Err(
+                "at least one transport ([meshtastic], [meshcore], or [nostr]) must be configured"
+                    .into(),
+            );
+        }
+        if self.bridge.max_chunks == 0 || self.bridge.max_chunks > 10 {
+            return Err("bridge.max_chunks must be between 1 and 10".into());
+        }
+        if self.bridge.dedup_max_entries == 0 {
+            return Err("bridge.dedup_max_entries must be greater than 0".into());
+        }
+        if self.bridge.per_source_per_min == 0 || self.bridge.global_per_min == 0 {
+            return Err("bridge rate limits must be greater than 0".into());
+        }
+
+        if let Some(mt) = &self.meshtastic {
+            validate_link_endpoint("meshtastic", mt.serial.as_deref(), mt.host.as_deref())?;
+            if mt.airtime_cap_ms_per_hour == 0 {
+                return Err("meshtastic.airtime_cap_ms_per_hour must be greater than 0".into());
+            }
+        }
+        if let Some(mc) = &self.meshcore {
+            validate_link_endpoint("meshcore", mc.serial.as_deref(), mc.host.as_deref())?;
+            if mc.airtime_cap_ms_per_hour == 0 {
+                return Err("meshcore.airtime_cap_ms_per_hour must be greater than 0".into());
+            }
+            if mc.app_name.trim().is_empty() {
+                return Err("meshcore.app_name must not be empty".into());
+            }
+        }
+        if let Some(nostr) = &self.nostr {
+            if nostr.relays.is_empty() {
+                return Err(
+                    "nostr.relays must list at least one relay URL (no default relays)".into(),
+                );
+            }
+            for relay in &nostr.relays {
+                if !is_allowed_relay_url(relay, nostr.allow_insecure_ws) {
+                    return Err(format!(
+                        "nostr relay '{relay}' rejected (expected wss://, or ws:// with allow_insecure_ws = true)"
+                    ));
+                }
+            }
+            match (&nostr.nsec_env, &nostr.nsec_file) {
+                (Some(var), None) => {
+                    if var.trim().is_empty() {
+                        return Err("nostr.nsec_env must not be empty".into());
+                    }
+                }
+                (None, Some(path)) => {
+                    check_owner_only_file(path, "nostr.nsec_file")?;
+                }
+                _ => {
+                    return Err("nostr requires exactly one of nsec_env or nsec_file".into());
+                }
+            }
+            if nostr.publish_linkage_proof && nostr.derive_persona.is_none() {
+                return Err(
+                    "nostr.publish_linkage_proof requires nostr.derive_persona to be set".into(),
+                );
+            }
+            if nostr.publish_retries == 0 {
+                return Err("nostr.publish_retries must be at least 1".into());
+            }
+        }
+
+        if self.direct_routes.is_empty() && self.channel_routes.is_empty() {
+            return Err(
+                "at least one [[direct_routes]] or [[channel_routes]] entry is required".into(),
+            );
+        }
+
+        let _ = self.build_routes()?;
+        Ok(())
+    }
+
+    pub fn build_routes(&self) -> Result<(Vec<DirectRoute>, Vec<ChannelRoute>), String> {
+        let mut direct = Vec::with_capacity(self.direct_routes.len());
+        for r in &self.direct_routes {
+            if r.name.trim().is_empty() {
+                return Err("direct_routes.name must not be empty".into());
+            }
+            let mt_node = match &r.meshtastic_node {
+                Some(raw) => {
+                    if self.meshtastic.is_none() {
+                        return Err(format!(
+                            "direct route '{}' names meshtastic_node without [meshtastic]",
+                            r.name
+                        ));
+                    }
+                    Some(parse_meshtastic_node(raw)?)
+                }
+                None => None,
+            };
+            let (mc_full, mc_prefix) = match &r.meshcore_pubkey {
+                Some(raw) => {
+                    if self.meshcore.is_none() {
+                        return Err(format!(
+                            "direct route '{}' names meshcore_pubkey without [meshcore]",
+                            r.name
+                        ));
+                    }
+                    parse_meshcore_key(raw)?
+                }
+                None => (None, None),
+            };
+            let nostr_pk = match &r.nostr_npub {
+                Some(raw) => {
+                    if self.nostr.is_none() {
+                        return Err(format!(
+                            "direct route '{}' names nostr_npub without [nostr]",
+                            r.name
+                        ));
+                    }
+                    Some(parse_nostr_npub(raw)?)
+                }
+                None => None,
+            };
+
+            let endpoint_count = usize::from(mt_node.is_some())
+                + usize::from(mc_full.is_some() || mc_prefix.is_some())
+                + usize::from(nostr_pk.is_some());
+            if endpoint_count < 2 {
+                return Err(format!(
+                    "direct route '{}' must configure at least two networks to bridge",
+                    r.name
+                ));
+            }
+
+            let prefix = r.prefix.clone().unwrap_or_else(|| format!("[{}] ", r.name));
+            direct.push(DirectRoute {
+                name: r.name.clone(),
+                meshtastic_node: mt_node,
+                meshcore_pubkey: mc_full,
+                meshcore_prefix: mc_prefix,
+                nostr_pubkey: nostr_pk,
+                prefix,
+            });
+        }
+
+        let mut channels = Vec::with_capacity(self.channel_routes.len());
+        for c in &self.channel_routes {
+            if c.name.trim().is_empty() {
+                return Err("channel_routes.name must not be empty".into());
+            }
+            if self.meshtastic.is_none() || self.meshcore.is_none() {
+                return Err(format!(
+                    "channel route '{}' requires both [meshtastic] and [meshcore]",
+                    c.name
+                ));
+            }
+            if c.meshcore_channel > 7 {
+                return Err(format!(
+                    "channel route '{}' meshcore_channel {} exceeds 7",
+                    c.name, c.meshcore_channel
+                ));
+            }
+            let prefix = c.prefix.clone().unwrap_or_else(|| format!("[{}] ", c.name));
+            channels.push(ChannelRoute {
+                name: c.name.clone(),
+                meshtastic_channel: c.meshtastic_channel,
+                meshcore_channel: c.meshcore_channel,
+                direction: c.direction.into(),
+                prefix,
+            });
+        }
+
+        Ok((direct, channels))
+    }
+}
+
+/// Loads Nostr signing material from env/file, deriving the `nsec-tree` persona when configured.
+pub fn load_nostr_identity(
+    cfg: &NostrConfig,
+    now_secs: u64,
+) -> Result<LoadedNostrIdentity, String> {
+    let raw_nsec: Zeroizing<String> = match (&cfg.nsec_env, &cfg.nsec_file) {
+        (Some(var), None) => {
+            let val = std::env::var(var)
+                .map_err(|_| format!("environment variable '{var}' is not set"))?;
+            Zeroizing::new(val.trim().to_string())
+        }
+        (None, Some(path)) => {
+            check_owner_only_file(path, "nostr.nsec_file")?;
+            let content = fs::read_to_string(path)
+                .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+            Zeroizing::new(content.trim().to_string())
+        }
+        _ => return Err("nostr requires exactly one of nsec_env or nsec_file".into()),
+    };
+
+    if let Some(persona) = &cfg.derive_persona {
+        let root =
+            NsecTreeRoot::from_nsec(&raw_nsec).map_err(|e| format!("invalid root nsec: {e}"))?;
+        let child = root
+            .derive_persona(persona, Some(0))
+            .map_err(|e| format!("failed to derive persona '{persona}': {e}"))?;
+
+        let linkage_proof_event = if cfg.publish_linkage_proof {
+            let proof = create_full_proof(&root, &child)
+                .map_err(|e| format!("failed to create linkage proof: {e}"))?;
+            let unsigned = to_nip78_unsigned_event(&proof, now_secs)
+                .map_err(|e| format!("failed to build NIP-78 event: {e}"))?;
+            let signed = sign_event(
+                root.master_secret(),
+                unsigned.created_at,
+                unsigned.kind,
+                unsigned.tags,
+                unsigned.content,
+            )
+            .map_err(|e| format!("failed to sign NIP-78 linkage proof: {e}"))?;
+            Some(signed)
+        } else {
+            None
+        };
+
+        let secret_key = Zeroizing::new(*child.secret_key());
+        let public_key = child.public_key;
+        let npub = child.npub.clone();
+        Ok(LoadedNostrIdentity {
+            secret_key,
+            public_key,
+            npub,
+            linkage_proof_event,
+        })
+    } else {
+        let secret_key = decode_nsec(&raw_nsec).map_err(|e| format!("invalid direct nsec: {e}"))?;
+        let public_key =
+            pubkey_from_secret(&secret_key).map_err(|e| format!("invalid secret key: {e}"))?;
+        let npub = encode_npub(&public_key);
+        Ok(LoadedNostrIdentity {
+            secret_key,
+            public_key,
+            npub,
+            linkage_proof_event: None,
+        })
+    }
+}
+
+/// Checks on Unix that `path` is a regular file with no group/other permissions (`mode & 0o077 == 0`).
+pub fn check_owner_only_file(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("{label} '{}' cannot be accessed: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{label} '{}' must be a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{label} '{}' permissions {:04o} are too open; run chmod 600",
+                path.display(),
+                mode & 0o777
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_link_endpoint(
+    name: &str,
+    serial: Option<&str>,
+    host: Option<&str>,
+) -> Result<(), String> {
+    match (serial, host) {
+        (Some(s), None) if !s.trim().is_empty() => Ok(()),
+        (None, Some(h)) if !h.trim().is_empty() => Ok(()),
+        _ => Err(format!(
+            "[{name}] must set exactly one non-empty 'serial' or 'host'"
+        )),
+    }
+}
+
+fn parse_meshtastic_node(raw: &str) -> Result<u32, String> {
+    let normalized = if raw.starts_with("mt:!") {
+        raw.to_string()
+    } else if raw.starts_with('!') {
+        format!("mt:{raw}")
+    } else {
+        format!("mt:!{raw}")
+    };
+    match CanonicalId::from_str(&normalized) {
+        Ok(CanonicalId::Meshtastic(n)) => Ok(n),
+        _ => Err(format!(
+            "invalid meshtastic node id '{raw}' (expected !deadbeef)"
+        )),
+    }
+}
+
+type ParsedMeshcoreKey = (Option<[u8; 32]>, Option<[u8; 6]>);
+
+fn parse_meshcore_key(raw: &str) -> Result<ParsedMeshcoreKey, String> {
+    let normalized = if raw.starts_with("mc:") {
+        raw.to_string()
+    } else {
+        format!("mc:{raw}")
+    };
+    match CanonicalId::from_str(&normalized) {
+        Ok(CanonicalId::MeshCoreFull(full)) => {
+            let mut prefix = [0u8; 6];
+            prefix.copy_from_slice(&full[..6]);
+            Ok((Some(full), Some(prefix)))
+        }
+        Ok(CanonicalId::MeshCorePrefix(prefix)) => Ok((None, Some(prefix))),
+        _ => Err(format!(
+            "invalid meshcore pubkey '{raw}' (expected 12 or 64 lowercase hex chars)"
+        )),
+    }
+}
+
+fn parse_nostr_npub(raw: &str) -> Result<[u8; 32], String> {
+    let stripped = raw.strip_prefix("nostr:").unwrap_or(raw);
+    decode_npub(stripped).map_err(|_| format!("invalid nostr npub '{raw}'"))
+}

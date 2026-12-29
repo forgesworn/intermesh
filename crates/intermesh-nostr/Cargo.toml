@@ -1,0 +1,22 @@
+[package]
+name = "intermesh-nostr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "NIP-01, NIP-17, NIP-44 v2, NIP-65, NIP-78, and nsec-tree identity primitives for intermesh"
+
+[dependencies]
+base64 = "0.22"
+bech32 = "0.12"
+hkdf = "0.12"
+hmac = "0.12"
+intermesh-core = { path = "../intermesh-core" }
+k256 = { version = "0.13", default-features = false, features = ["schnorr", "arithmetic"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.10", default-features = false }
+zeroize = { version = "1", features = ["derive"] }

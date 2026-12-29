@@ -1,0 +1,24 @@
+[Unit]
+Description=intermesh Meshtastic, MeshCore, and Nostr bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=intermesh
+Group=dialout
+StateDirectory=intermesh
+StateDirectoryMode=0700
+ConfigurationDirectory=intermesh
+ConfigurationDirectoryMode=0700
+ExecStart=/usr/local/bin/intermesh run --config /etc/intermesh/config.toml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/intermesh
+
+[Install]
+WantedBy=multi-user.target

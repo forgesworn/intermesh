@@ -1,39 +1,52 @@
 # intermesh
 
-A clean-room, MIT-licensed Rust bridge between **Meshtastic**, **MeshCore**, and **Nostr**.
+A clean-room, MIT-licensed Rust bridge between **Meshtastic**, **MeshCore**, and **Nostr**, built by **TheCryptoDonkey / ForgeSworn**.
 
-> **Status: early development (Phase 2 complete).**
-> `intermesh-core` provides the canonical message model, UTF-8 text chunking, clean-room Meshtastic and MeshCore stream framing and wire codecs, Nostr `npub` handling, and pure stateless translators with golden binary test vectors. Radio serial/TCP connectors, Nostr relay I/O, and the daemon router are scheduled for Phases 3–5; the `intermesh` CLI is currently a stub.
+`intermesh` links completely stock Meshtastic handhelds, stock MeshCore companions, and standard NIP-17 Nostr clients from one static binary with zero MQTT broker dependencies and zero built-in default servers.
 
-## Design goals
+## Deployment modes
 
-- **Two deployment shapes, one daemon:**
-  - **Local bridge:** connect a Meshtastic radio and a MeshCore radio to one host (no internet required).
-  - **Cross-country over Nostr:** relay 1:1 DMs between local LoRa meshes as NIP-17/NIP-44 encrypted Nostr direct messages (`npub` to `npub`), with standard Nostr clients as first-class endpoints.
-- **Zero default servers or contacts:** no built-in Nostr relays, telemetry, analytics, or MQTT broker dependencies. Every relay URL and device path is configured explicitly by the operator.
-- **Clean-room wire codecs:** Meshtastic protobuf wire fields and MeshCore companion frames are hand-encoded in safe Rust (`#![forbid(unsafe_code)]`) without copying or generating code from GPL-3.0 definitions.
+1. **Local radio bridge (Wave 1):** connect a Meshtastic radio and a MeshCore companion radio to one Raspberry Pi, Linux box, or Mac (USB serial or TCP) to bridge 1:1 DMs and private channels with no internet required.
+2. **Solo Radio to Nostr (Wave 2):** attach one radio at home and message it from any NIP-17 Nostr app on your phone using a dedicated `nsec-tree` persona key.
+3. **Cross-country Mesh to Mesh over Nostr (Wave 2):** run `intermesh` on two hosts in different countries; the long hop travels as NIP-44 encrypted, NIP-17 gift-wrapped Nostr DMs (`npub` to `npub`).
 
-## Workspace layout
+## Current status and verification scope
 
-- `crates/intermesh-core` — hardware-free protocol model, wire codecs, chunking, and pure translators.
-- `crates/intermesh` — CLI daemon binary (stub until Phases 3–5).
-- `protocol-pins.toml` and `scripts/check-protocol-pins.sh` — pinned upstream reference tags and drift check script.
+- **Implemented and verified against scripted TCP fake radios and an in-process NIP-01 relay:**
+  - Clean-room Meshtastic protobuf wire codecs and `0x94 0xC3` stream framing (`intermesh-core`).
+  - MeshCore companion v1/v3 binary framing and codecs aligned with firmware `v1.17.1` (`intermesh-core`).
+  - `nsec-tree` v1.5.1 deterministic sub-identity derivation, NIP-78 linkage proofs, NIP-44 v2 encryption, NIP-17 gift wraps, and NIP-65 relay parsing (`intermesh-nostr`).
+  - Async `tokio` serial/TCP connectors, rolling EU 868 airtime ledger, atomic owner-only state persistence (`0600`), `intermesh check` preflight diagnostics, and `keygen`/`derive` CLI subcommands (`intermesh`).
+- **Pending:** physical dual-Heltec RF acceptance testing on live radio hardware.
+
+## Quickstart
+
+```sh
+cargo build --release --locked
+./target/release/intermesh --help
+./target/release/intermesh check --config examples/local-mt-mc.toml
+./target/release/intermesh run --config examples/local-mt-mc.toml
+```
+
+See [docs/SETUP-GUIDE.md](docs/SETUP-GUIDE.md), [examples/local-mt-mc.toml](examples/local-mt-mc.toml), and [examples/cross-country-nostr.toml](examples/cross-country-nostr.toml) for full configuration and service units (`deploy/`).
+
+## CLI commands
+
+- `intermesh run --config <config.toml>` — run the bridge daemon with persistent dedup and airtime state.
+- `intermesh check --config <config.toml>` — validate config, file permissions, serial devices, radio handshakes, and Nostr relay connections.
+- `intermesh keygen [--out <file>] [--print-nsec]` — generate a fresh secp256k1 Nostr keypair.
+- `intermesh derive --persona <name> [--index <n>] (--nsec-file <file> | --nsec-env <VAR>) [--out <file>] [--print-proof]` — derive an `nsec-tree` persona key and optional signed kind `30078` linkage proof.
 
 ## Build and test
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --locked
 ```
 
-Example config shape planned for Phase 5 (illustrative placeholders only):
-
-```toml
-[nostr]
-relays = ["wss://relay.example.org"]
-```
+Upstream protocol references (`meshcore-dev/MeshCore` MIT and `meshtastic/protobufs` GPL-3.0 reference-only) are tracked in [protocol-pins.toml](protocol-pins.toml) via [scripts/check-protocol-pins.sh](scripts/check-protocol-pins.sh). `intermesh` never copies or generates code from GPL-3.0 definitions and depends only on MIT / Apache-2.0 crates.
 
 ## Licence
 
-MIT — see [LICENSE](LICENSE). Value-for-value support links are listed in [.github/FUNDING.yml](.github/FUNDING.yml).
+MIT — see [LICENSE](LICENSE). Value-for-value support links are in [.github/FUNDING.yml](.github/FUNDING.yml).

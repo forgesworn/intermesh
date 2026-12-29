@@ -1,0 +1,1311 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+use intermesh::config::Config;
+use intermesh::daemon;
+use intermesh_core::model::hex_encode;
+use intermesh_core::wire::meshcore::{
+    Deframer as McDeframer, CMD_APP_START, CMD_DEVICE_QUERY, CMD_GET_CONTACTS,
+    CMD_SEND_CHANNEL_TXT_MSG, CMD_SEND_TXT_MSG, CMD_SYNC_NEXT_MESSAGE, PUSH_MSG_WAITING,
+    PUSH_SEND_CONFIRMED, RESP_CHANNEL_MSG_V3, RESP_CONTACT, RESP_CONTACTS_START,
+    RESP_CONTACT_MSG_V3, RESP_DEVICE_INFO, RESP_END_OF_CONTACTS, RESP_NO_MORE_MESSAGES, RESP_OK,
+    RESP_SELF_INFO, RESP_SENT, TXT_TYPE_PLAIN,
+};
+use intermesh_core::wire::meshtastic::{
+    self, pb, Deframer as MtDeframer, BROADCAST, PORT_TEXT_MESSAGE_APP,
+};
+use intermesh_core::wire::nostr::encode_npub;
+use intermesh_nostr::event::{NostrEvent, KIND_GIFT_WRAP};
+use intermesh_nostr::identity::{encode_nsec, pubkey_from_secret, NsecTreeRoot};
+use intermesh_nostr::nip17::{gift_wrap, unwrap_gift_wrap};
+
+static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("intermesh-{prefix}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn write_owner_only(path: &Path, content: &str) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .expect("open owner-only file");
+        f.write_all(content.as_bytes()).expect("write file");
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, content).expect("write file");
+    }
+}
+
+async fn wait_until(timeout_dur: Duration, mut pred: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout_dur;
+    while Instant::now() < deadline {
+        if pred() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(pred(), "condition not satisfied within {timeout_dur:?}");
+}
+
+async fn wait_until_async<F, Fut>(timeout_dur: Duration, mut pred: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + timeout_dur;
+    while Instant::now() < deadline {
+        if pred().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        pred().await,
+        "async condition not satisfied within {timeout_dur:?}"
+    );
+}
+
+// ------------------------------------------------------------------ Fake Meshtastic TCP radio
+
+struct FakeMeshtastic {
+    addr: String,
+    received: Arc<Mutex<Vec<(u32, u32, String)>>>,
+    inject_tx: mpsc::UnboundedSender<(u32, u32, u32, u32, String)>,
+    drop_tx: broadcast::Sender<()>,
+    conns: Arc<AtomicUsize>,
+}
+
+impl FakeMeshtastic {
+    async fn start(my_node_num: u32) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mt");
+        let addr = listener.local_addr().unwrap().to_string();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let received_cl = received.clone();
+        let (inject_tx, mut inject_rx) = mpsc::unbounded_channel::<(u32, u32, u32, u32, String)>();
+        let (drop_tx, _) = broadcast::channel::<()>(8);
+        let drop_tx_cl = drop_tx.clone();
+        let (fan_tx, _) = broadcast::channel::<Vec<u8>>(64);
+        let fan_tx_cl = fan_tx.clone();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let conns_cl = conns.clone();
+
+        // Build injected FromRadio frames and broadcast to active socket.
+        tokio::spawn(async move {
+            while let Some((from, to, channel, pkt_id, text)) = inject_rx.recv().await {
+                let mut data = Vec::new();
+                pb::uint(&mut data, 1, u64::from(PORT_TEXT_MESSAGE_APP));
+                pb::bytes(&mut data, 2, text.as_bytes());
+                let mut pkt = Vec::new();
+                pb::fixed32(&mut pkt, 1, from);
+                pb::fixed32(&mut pkt, 2, to);
+                if channel != 0 {
+                    pb::uint(&mut pkt, 3, u64::from(channel));
+                }
+                pb::bytes(&mut pkt, 4, &data);
+                pb::fixed32(&mut pkt, 6, pkt_id);
+                pb::uint(&mut pkt, 7, now_secs());
+                let mut fr = Vec::new();
+                pb::bytes(&mut fr, 2, &pkt);
+                let framed = meshtastic::frame(&fr).unwrap();
+                let _ = fan_tx_cl.send(framed);
+            }
+        });
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                conns_cl.fetch_add(1, Ordering::SeqCst);
+                let (mut r, mut w) = stream.into_split();
+                let received = received_cl.clone();
+                let mut fan_rx = fan_tx.subscribe();
+                let mut drop_rx = drop_tx_cl.subscribe();
+
+                tokio::spawn(async move {
+                    let mut deframer = MtDeframer::default();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        tokio::select! {
+                            _ = drop_rx.recv() => break,
+                            Ok(bytes) = fan_rx.recv() => {
+                                if w.write_all(&bytes).await.is_err() {
+                                    break;
+                                }
+                            }
+                            got = r.read(&mut buf) => {
+                                let Ok(n) = got else { break };
+                                if n == 0 { break; }
+                                for raw in deframer.push(&buf[..n]) {
+                                    let Ok(fields) = pb::fields(&raw) else { continue };
+                                    for (f, v) in fields {
+                                        match (f, v) {
+                                            (3, pb::Value::Int(cfg_id)) => {
+                                                // MyNodeInfo + Metadata + QueueStatus + ConfigCompleteId
+                                                let mut my = Vec::new();
+                                                pb::uint(&mut my, 1, u64::from(my_node_num));
+                                                let mut fr1 = Vec::new();
+                                                pb::bytes(&mut fr1, 3, &my);
+                                                let _ = w.write_all(&meshtastic::frame(&fr1).unwrap()).await;
+
+                                                let mut md = Vec::new();
+                                                pb::bytes(&mut md, 1, b"2.7.26.e2e");
+                                                let mut fr2 = Vec::new();
+                                                pb::bytes(&mut fr2, 13, &md);
+                                                let _ = w.write_all(&meshtastic::frame(&fr2).unwrap()).await;
+
+                                                let mut qs = Vec::new();
+                                                pb::uint(&mut qs, 2, 16);
+                                                pb::uint(&mut qs, 3, 16);
+                                                let mut fr3 = Vec::new();
+                                                pb::bytes(&mut fr3, 11, &qs);
+                                                let _ = w.write_all(&meshtastic::frame(&fr3).unwrap()).await;
+
+                                                let mut fr4 = Vec::new();
+                                                pb::uint(&mut fr4, 7, cfg_id);
+                                                let _ = w.write_all(&meshtastic::frame(&fr4).unwrap()).await;
+                                            }
+                                            (1, pb::Value::Bytes(pkt_bytes)) => {
+                                                let mut to = 0u32;
+                                                let mut channel = 0u32;
+                                                let mut payload = Vec::new();
+                                                if let Ok(pfields) = pb::fields(pkt_bytes) {
+                                                    for (pf, pv) in pfields {
+                                                        match (pf, pv) {
+                                                            (2, pb::Value::Int(n)) => to = n as u32,
+                                                            (3, pb::Value::Int(n)) => channel = n as u32,
+                                                            (4, pb::Value::Bytes(d)) => {
+                                                                if let Ok(dfields) = pb::fields(d) {
+                                                                    for (df, dv) in dfields {
+                                                                        if let (2, pb::Value::Bytes(p)) = (df, dv) {
+                                                                            payload = p.to_vec();
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                }
+                                                let text = String::from_utf8_lossy(&payload).to_string();
+                                                received.lock().await.push((to, channel, text));
+
+                                                let mut qs = Vec::new();
+                                                pb::uint(&mut qs, 2, 16);
+                                                pb::uint(&mut qs, 3, 16);
+                                                let mut fr_qs = Vec::new();
+                                                pb::bytes(&mut fr_qs, 11, &qs);
+                                                let _ = w.write_all(&meshtastic::frame(&fr_qs).unwrap()).await;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        Self {
+            addr,
+            received,
+            inject_tx,
+            drop_tx,
+            conns,
+        }
+    }
+
+    fn inject_dm(&self, from: u32, to: u32, pkt_id: u32, text: &str) {
+        let _ = self.inject_tx.send((from, to, 0, pkt_id, text.to_string()));
+    }
+
+    fn inject_channel(&self, from: u32, channel: u32, pkt_id: u32, text: &str) {
+        let _ = self
+            .inject_tx
+            .send((from, BROADCAST, channel, pkt_id, text.to_string()));
+    }
+}
+
+// ------------------------------------------------------------------ Fake MeshCore TCP companion
+
+type ReceivedMcDms = Arc<Mutex<Vec<([u8; 6], String)>>>;
+
+struct FakeMeshCore {
+    addr: String,
+    received_dms: ReceivedMcDms,
+    received_channels: Arc<Mutex<Vec<(u8, String)>>>,
+    pending_msgs: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    wake_tx: broadcast::Sender<()>,
+    drop_tx: broadcast::Sender<()>,
+    conns: Arc<AtomicUsize>,
+}
+
+impl FakeMeshCore {
+    async fn start(self_pubkey: [u8; 32], contacts: Vec<([u8; 32], String)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mc");
+        let addr = listener.local_addr().unwrap().to_string();
+        let received_dms = Arc::new(Mutex::new(Vec::new()));
+        let received_channels = Arc::new(Mutex::new(Vec::new()));
+        let pending_msgs = Arc::new(Mutex::new(VecDeque::new()));
+        let (wake_tx, _) = broadcast::channel::<()>(32);
+        let (drop_tx, _) = broadcast::channel::<()>(8);
+        let conns = Arc::new(AtomicUsize::new(0));
+
+        let dms_cl = received_dms.clone();
+        let chs_cl = received_channels.clone();
+        let pending_cl = pending_msgs.clone();
+        let wake_cl = wake_tx.clone();
+        let drop_cl = drop_tx.clone();
+        let conns_cl = conns.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                conns_cl.fetch_add(1, Ordering::SeqCst);
+                let (mut r, mut w) = stream.into_split();
+                let dms = dms_cl.clone();
+                let chs = chs_cl.clone();
+                let pending = pending_cl.clone();
+                let contacts = contacts.clone();
+                let mut wake_rx = wake_cl.subscribe();
+                let mut drop_rx = drop_cl.subscribe();
+
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let mut acc: Vec<u8> = Vec::new();
+                    let mut ack_seq = 1u32;
+
+                    loop {
+                        tokio::select! {
+                            _ = drop_rx.recv() => break,
+                            Ok(()) = wake_rx.recv() => {
+                                let tickle = mc_host_frame(&[PUSH_MSG_WAITING]);
+                                if w.write_all(&tickle).await.is_err() {
+                                    break;
+                                }
+                            }
+                            got = r.read(&mut buf) => {
+                                let Ok(n) = got else { break };
+                                if n == 0 { break; }
+                                acc.extend_from_slice(&buf[..n]);
+                                while let Some(cmd) = pop_mc_client_frame(&mut acc) {
+                                    let Some(&op) = cmd.first() else { continue };
+                                    match op {
+                                        CMD_DEVICE_QUERY => {
+                                            let mut dev = vec![RESP_DEVICE_INFO, 13, 175, 40];
+                                            dev.extend_from_slice(&0u32.to_le_bytes());
+                                            dev.extend_from_slice(b"06-Jun-2026\0");
+                                            let mut model = [0u8; 40];
+                                            model[..9].copy_from_slice(b"Heltec V3");
+                                            dev.extend_from_slice(&model);
+                                            let mut ver = [0u8; 20];
+                                            ver[..7].copy_from_slice(b"v1.17.1");
+                                            dev.extend_from_slice(&ver);
+                                            dev.push(0);
+                                            dev.push(1);
+                                            if w.write_all(&mc_host_frame(&dev)).await.is_err() { return; }
+                                        }
+                                        CMD_APP_START => {
+                                            let mut si = vec![RESP_SELF_INFO, 1, 20, 22];
+                                            si.extend_from_slice(&self_pubkey);
+                                            si.extend_from_slice(&0i32.to_le_bytes());
+                                            si.extend_from_slice(&0i32.to_le_bytes());
+                                            si.extend_from_slice(&[0, 0, 0x15, 0]);
+                                            si.extend_from_slice(&869_618u32.to_le_bytes());
+                                            si.extend_from_slice(&62_500u32.to_le_bytes());
+                                            si.push(8);
+                                            si.push(5);
+                                            si.extend_from_slice(b"FakeMC");
+                                            if w.write_all(&mc_host_frame(&si)).await.is_err() { return; }
+                                        }
+                                        CMD_GET_CONTACTS => {
+                                            let mut start = vec![RESP_CONTACTS_START];
+                                            start.extend_from_slice(&(contacts.len() as u32).to_le_bytes());
+                                            if w.write_all(&mc_host_frame(&start)).await.is_err() { return; }
+                                            for (pk, name) in &contacts {
+                                                let mut c = vec![RESP_CONTACT];
+                                                c.extend_from_slice(pk);
+                                                c.push(1);
+                                                c.push(0);
+                                                c.push(0xff);
+                                                c.extend_from_slice(&[0u8; 64]);
+                                                let mut nb = [0u8; 32];
+                                                let nbytes = name.as_bytes();
+                                                let copy_len = nbytes.len().min(32);
+                                                nb[..copy_len].copy_from_slice(&nbytes[..copy_len]);
+                                                c.extend_from_slice(&nb);
+                                                c.extend_from_slice(&0u32.to_le_bytes());
+                                                c.extend_from_slice(&0i32.to_le_bytes());
+                                                c.extend_from_slice(&0i32.to_le_bytes());
+                                                c.extend_from_slice(&1u32.to_le_bytes());
+                                                if w.write_all(&mc_host_frame(&c)).await.is_err() { return; }
+                                            }
+                                            let end = vec![RESP_END_OF_CONTACTS, 1, 0, 0, 0];
+                                            if w.write_all(&mc_host_frame(&end)).await.is_err() { return; }
+                                        }
+                                        CMD_SYNC_NEXT_MESSAGE => {
+                                            let next = pending.lock().await.pop_front();
+                                            let frame = next.unwrap_or_else(|| vec![RESP_NO_MORE_MESSAGES]);
+                                            if w.write_all(&mc_host_frame(&frame)).await.is_err() { return; }
+                                        }
+                                        CMD_SEND_TXT_MSG => {
+                                            let prefix: [u8; 6] = cmd[7..13].try_into().unwrap();
+                                            let text = String::from_utf8_lossy(&cmd[13..]).to_string();
+                                            dms.lock().await.push((prefix, text));
+                                            let tag = ack_seq;
+                                            ack_seq += 1;
+                                            let mut sent = vec![RESP_SENT, 1];
+                                            sent.extend_from_slice(&tag.to_le_bytes());
+                                            sent.extend_from_slice(&1200u32.to_le_bytes());
+                                            if w.write_all(&mc_host_frame(&sent)).await.is_err() { return; }
+
+                                            let mut conf = vec![PUSH_SEND_CONFIRMED];
+                                            conf.extend_from_slice(&tag.to_le_bytes());
+                                            conf.extend_from_slice(&150u32.to_le_bytes());
+                                            if w.write_all(&mc_host_frame(&conf)).await.is_err() { return; }
+                                        }
+                                        CMD_SEND_CHANNEL_TXT_MSG => {
+                                            let ch = cmd[2];
+                                            let text = String::from_utf8_lossy(&cmd[7..]).to_string();
+                                            chs.lock().await.push((ch, text));
+                                            if w.write_all(&mc_host_frame(&[RESP_OK])).await.is_err() { return; }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // Silence unused import warning for McDeframer while checking test client framing symmetry.
+        let _ = McDeframer::default();
+
+        Self {
+            addr,
+            received_dms,
+            received_channels,
+            pending_msgs,
+            wake_tx,
+            drop_tx,
+            conns,
+        }
+    }
+
+    async fn inject_dm_v3(&self, prefix: [u8; 6], ts: u32, text: &str) {
+        let mut msg = vec![RESP_CONTACT_MSG_V3, (-12i8) as u8, 0, 0];
+        msg.extend_from_slice(&prefix);
+        msg.push(0xff);
+        msg.push(TXT_TYPE_PLAIN);
+        msg.extend_from_slice(&ts.to_le_bytes());
+        msg.extend_from_slice(text.as_bytes());
+        self.pending_msgs.lock().await.push_back(msg);
+        let _ = self.wake_tx.send(());
+    }
+
+    async fn inject_channel_v3(&self, ch: u8, ts: u32, text: &str) {
+        let mut msg = vec![
+            RESP_CHANNEL_MSG_V3,
+            (-8i8) as u8,
+            0,
+            0,
+            ch,
+            0xff,
+            TXT_TYPE_PLAIN,
+        ];
+        msg.extend_from_slice(&ts.to_le_bytes());
+        msg.extend_from_slice(text.as_bytes());
+        self.pending_msgs.lock().await.push_back(msg);
+        let _ = self.wake_tx.send(());
+    }
+}
+
+fn mc_host_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + payload.len());
+    out.push(b'>');
+    out.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn pop_mc_client_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let start = buf.iter().position(|&b| b == b'<')?;
+    buf.drain(..start);
+    if buf.len() < 3 {
+        return None;
+    }
+    let len = u16::from_le_bytes([buf[1], buf[2]]) as usize;
+    if buf.len() < 3 + len {
+        return None;
+    }
+    let payload = buf[3..3 + len].to_vec();
+    buf.drain(..3 + len);
+    Some(payload)
+}
+
+// ------------------------------------------------------------------ In-process NIP-01 relay
+
+struct FakeRelay {
+    url: String,
+    events: Arc<Mutex<Vec<NostrEvent>>>,
+    tx: broadcast::Sender<NostrEvent>,
+}
+
+impl FakeRelay {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (tx, _) = broadcast::channel::<NostrEvent>(128);
+
+        let events_cl = events.clone();
+        let tx_cl = tx.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let events = events_cl.clone();
+                let tx = tx_cl.clone();
+                let mut rx = tx.subscribe();
+
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let (mut write, mut read) = ws.split();
+                    let mut subs: Vec<(String, Value)> = Vec::new();
+
+                    loop {
+                        tokio::select! {
+                            Ok(ev) = rx.recv() => {
+                                for (sub_id, filter) in &subs {
+                                    if matches_filter(&ev, filter) {
+                                        let msg = json!(["EVENT", sub_id, ev]);
+                                        if write.send(WsMessage::text(msg.to_string())).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            got = read.next() => {
+                                let Some(Ok(frame)) = got else { break };
+                                let WsMessage::Text(text) = frame else { continue };
+                                let Ok(arr) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                                match arr[0].as_str() {
+                                    Some("EVENT") => {
+                                        if let Ok(ev) = serde_json::from_value::<NostrEvent>(arr[1].clone()) {
+                                            let id = ev.id.clone();
+                                            events.lock().await.push(ev.clone());
+                                            let _ = tx.send(ev);
+                                            let ok = json!(["OK", id, true, ""]);
+                                            let _ = write.send(WsMessage::text(ok.to_string())).await;
+                                        }
+                                    }
+                                    Some("REQ") => {
+                                        if let Some(sub_id) = arr[1].as_str() {
+                                            let filter = arr[2].clone();
+                                            let snapshot = events.lock().await.clone();
+                                            for ev in snapshot {
+                                                if matches_filter(&ev, &filter) {
+                                                    let msg = json!(["EVENT", sub_id, ev]);
+                                                    let _ = write.send(WsMessage::text(msg.to_string())).await;
+                                                }
+                                            }
+                                            let eose = json!(["EOSE", sub_id]);
+                                            let _ = write.send(WsMessage::text(eose.to_string())).await;
+                                            subs.retain(|(id, _)| id != sub_id);
+                                            subs.push((sub_id.to_string(), filter));
+                                        }
+                                    }
+                                    Some("CLOSE") => {
+                                        if let Some(sub_id) = arr[1].as_str() {
+                                            subs.retain(|(id, _)| id != sub_id);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        Self { url, events, tx }
+    }
+
+    async fn publish(&self, ev: NostrEvent) {
+        self.events.lock().await.push(ev.clone());
+        let _ = self.tx.send(ev);
+    }
+}
+
+fn matches_filter(ev: &NostrEvent, filter: &Value) -> bool {
+    if let Some(kinds) = filter.get("kinds").and_then(Value::as_array) {
+        if !kinds
+            .iter()
+            .filter_map(Value::as_u64)
+            .any(|k| k == u64::from(ev.kind))
+        {
+            return false;
+        }
+    }
+    if let Some(authors) = filter.get("authors").and_then(Value::as_array) {
+        if !authors
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|a| a == ev.pubkey)
+        {
+            return false;
+        }
+    }
+    if let Some(p_vals) = filter.get("#p").and_then(Value::as_array) {
+        let wanted: Vec<&str> = p_vals.iter().filter_map(Value::as_str).collect();
+        let has_p = ev.tags.iter().any(|t| {
+            t.first().map(String::as_str) == Some("p")
+                && t.get(1).is_some_and(|v| wanted.contains(&v.as_str()))
+        });
+        if !has_p {
+            return false;
+        }
+    }
+    if let Some(since) = filter.get("since").and_then(Value::as_u64) {
+        if ev.created_at < since {
+            return false;
+        }
+    }
+    true
+}
+
+// ------------------------------------------------------------------ 7 E2E tests
+
+#[tokio::test]
+async fn e2e_local_mt_mc_two_way_dm_and_channels() {
+    let tmp = TempDir::new("local-mt-mc");
+    let state_path = tmp.path().join("state.json");
+
+    let mt_self = 0x1000_0001u32;
+    let alice_mt = 0x2000_0002u32;
+    let mc_self = [0x11u8; 32];
+    let alice_mc = [0x22u8; 32];
+    let alice_mc_prefix: [u8; 6] = alice_mc[..6].try_into().unwrap();
+
+    let mt = FakeMeshtastic::start(mt_self).await;
+    let mc = FakeMeshCore::start(mc_self, vec![(alice_mc, "Alice".into())]).await;
+
+    let toml_cfg = format!(
+        r#"
+[bridge]
+state_file = {:?}
+max_chunks = 3
+
+[meshtastic]
+host = {:?}
+send_gap_ms = 20
+
+[meshcore]
+host = {:?}
+send_gap_ms = 20
+
+[[direct_routes]]
+name = "alice"
+meshtastic_node = "!20000002"
+meshcore_pubkey = {:?}
+prefix = "[Alice] "
+
+[[channel_routes]]
+name = "ops"
+meshtastic_channel = 1
+meshcore_channel = 2
+direction = "both"
+prefix = "[Ops] "
+
+[[channel_routes]]
+name = "alerts"
+meshtastic_channel = 3
+meshcore_channel = 4
+direction = "mt_to_mc"
+prefix = "[Alert] "
+"#,
+        state_path,
+        mt.addr,
+        mc.addr,
+        hex_encode(&alice_mc)
+    );
+
+    let cfg = Config::from_toml_str(&toml_cfg).unwrap();
+    let handle = daemon::start(cfg).await.unwrap();
+
+    wait_until(Duration::from_secs(5), || {
+        mt.conns.load(Ordering::SeqCst) >= 1 && mc.conns.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 1. MT DM -> MC DM
+    mt.inject_dm(alice_mt, mt_self, 0xaa01, "from handheld");
+    wait_until_async(Duration::from_secs(5), || async {
+        !mc.received_dms.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        mc.received_dms.lock().await[0],
+        (alice_mc_prefix, "[Alice] from handheld".to_string())
+    );
+
+    // 2. MC V3 DM -> MT DM
+    mc.inject_dm_v3(alice_mc_prefix, 1_700_000_100, "reply from meshcore")
+        .await;
+    wait_until_async(Duration::from_secs(5), || async {
+        !mt.received.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        mt.received.lock().await[0],
+        (alice_mt, 0, "[Alice] reply from meshcore".to_string())
+    );
+
+    // 3. Bidirectional channel (MT ch 1 -> MC ch 2, MC ch 2 -> MT ch 1)
+    mt.inject_channel(alice_mt, 1, 0xaa02, "ops ping");
+    wait_until_async(Duration::from_secs(5), || async {
+        !mc.received_channels.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        mc.received_channels.lock().await[0],
+        (2, "[Ops] ops ping".to_string())
+    );
+
+    mc.inject_channel_v3(2, 1_700_000_101, "ops pong").await;
+    wait_until_async(Duration::from_secs(5), || async {
+        mt.received.lock().await.len() >= 2
+    })
+    .await;
+    assert_eq!(
+        mt.received.lock().await[1],
+        (BROADCAST, 1, "[Ops] ops pong".to_string())
+    );
+
+    // 4. Unidirectional mt_to_mc allows MT->MC and drops MC->MT
+    mc.inject_channel_v3(4, 1_700_000_102, "should be dropped")
+        .await;
+    mt.inject_channel(alice_mt, 3, 0xaa03, "alert notice");
+    wait_until_async(Duration::from_secs(5), || async {
+        mc.received_channels.lock().await.len() >= 2
+    })
+    .await;
+    assert_eq!(
+        mc.received_channels.lock().await[1],
+        (4, "[Alert] alert notice".to_string())
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(mt.received.lock().await.len(), 2);
+
+    handle.shutdown().await.unwrap();
+    assert!(state_path.exists());
+}
+
+#[tokio::test]
+async fn e2e_restart_persists_dedup_and_refuses_corrupt_state() {
+    let tmp = TempDir::new("restart-dedup");
+    let state_path = tmp.path().join("state.json");
+
+    let mt_self = 0x1000_0001u32;
+    let alice_mt = 0x2000_0002u32;
+    let mc_self = [0x11u8; 32];
+    let alice_mc = [0x22u8; 32];
+    let alice_mc_prefix: [u8; 6] = alice_mc[..6].try_into().unwrap();
+
+    let mt = FakeMeshtastic::start(mt_self).await;
+    let mc = FakeMeshCore::start(mc_self, vec![(alice_mc, "Alice".into())]).await;
+
+    let toml_cfg = format!(
+        r#"
+[bridge]
+state_file = {:?}
+
+[meshtastic]
+host = {:?}
+send_gap_ms = 20
+
+[meshcore]
+host = {:?}
+send_gap_ms = 20
+
+[[direct_routes]]
+name = "alice"
+meshtastic_node = "!20000002"
+meshcore_pubkey = {:?}
+"#,
+        state_path,
+        mt.addr,
+        mc.addr,
+        hex_encode(&alice_mc)
+    );
+
+    let cfg = Config::from_toml_str(&toml_cfg).unwrap();
+    let h1 = daemon::start(cfg.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    mt.inject_dm(alice_mt, mt_self, 0xdd01, "once only");
+    mc.inject_dm_v3(alice_mc_prefix, 1_700_000_200, "mc once")
+        .await;
+
+    wait_until_async(Duration::from_secs(5), || async {
+        mc.received_dms.lock().await.len() == 1 && mt.received.lock().await.len() == 1
+    })
+    .await;
+    h1.shutdown().await.unwrap();
+
+    // Restart with the persisted state and replay the exact same packets.
+    let h2 = daemon::start(cfg.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    mt.inject_dm(alice_mt, mt_self, 0xdd01, "once only");
+    mc.inject_dm_v3(alice_mc_prefix, 1_700_000_200, "mc once")
+        .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(mc.received_dms.lock().await.len(), 1);
+    assert_eq!(mt.received.lock().await.len(), 1);
+    h2.shutdown().await.unwrap();
+
+    // Corrupt state file must be refused explicitly on startup.
+    write_owner_only(&state_path, "{not valid json");
+    assert!(daemon::start(cfg).await.is_err());
+}
+
+#[tokio::test]
+async fn e2e_radio_tcp_drop_reconnects_and_resumes() {
+    let mt_self = 0x1000_0001u32;
+    let alice_mt = 0x2000_0002u32;
+    let mc_self = [0x11u8; 32];
+    let alice_mc = [0x22u8; 32];
+
+    let mt = FakeMeshtastic::start(mt_self).await;
+    let mc = FakeMeshCore::start(mc_self, vec![(alice_mc, "Alice".into())]).await;
+
+    let toml_cfg = format!(
+        r#"
+[meshtastic]
+host = {:?}
+send_gap_ms = 20
+
+[meshcore]
+host = {:?}
+send_gap_ms = 20
+
+[[direct_routes]]
+name = "alice"
+meshtastic_node = "!20000002"
+meshcore_pubkey = {:?}
+"#,
+        mt.addr,
+        mc.addr,
+        hex_encode(&alice_mc)
+    );
+
+    let cfg = Config::from_toml_str(&toml_cfg).unwrap();
+    let handle = daemon::start(cfg).await.unwrap();
+
+    wait_until(Duration::from_secs(5), || {
+        mt.conns.load(Ordering::SeqCst) >= 1 && mc.conns.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    let _ = mt.drop_tx.send(());
+    let _ = mc.drop_tx.send(());
+
+    // Wait for automatic reconnect on both radios (backoff starts at 1s).
+    wait_until(Duration::from_secs(5), || {
+        mt.conns.load(Ordering::SeqCst) >= 2 && mc.conns.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    mt.inject_dm(alice_mt, mt_self, 0xee01, "after reconnect");
+    wait_until_async(Duration::from_secs(5), || async {
+        !mc.received_dms.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(mc.received_dms.lock().await[0].1, "[alice] after reconnect");
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_solo_radio_nostr_nip17_and_forged_wrap_rejection() {
+    let tmp = TempDir::new("solo-nostr");
+    let bridge_key_path = tmp.path().join("bridge.nsec");
+    let bridge_root_sk = [0x01u8; 32];
+    write_owner_only(&bridge_key_path, &encode_nsec(&bridge_root_sk));
+
+    let bridge_persona = NsecTreeRoot::from_nsec_bytes(&bridge_root_sk)
+        .unwrap()
+        .derive_persona("intermesh", Some(0))
+        .unwrap();
+
+    let mut friend_sk = [0u8; 32];
+    friend_sk[31] = 0x55;
+    let friend_pk = pubkey_from_secret(&friend_sk).unwrap();
+    let friend_npub = encode_npub(&friend_pk);
+
+    let mt_self = 0x1000_0001u32;
+    let friend_mt = 0x3000_0003u32;
+    let mt = FakeMeshtastic::start(mt_self).await;
+    let relay = FakeRelay::start().await;
+
+    let toml_cfg = format!(
+        r#"
+[meshtastic]
+host = {:?}
+send_gap_ms = 20
+
+[nostr]
+nsec_file = {:?}
+relays = [{:?}]
+allow_insecure_ws = true
+derive_persona = "intermesh"
+publish_linkage_proof = true
+
+[[direct_routes]]
+name = "friend"
+meshtastic_node = "!30000003"
+nostr_npub = {:?}
+prefix = "[Friend] "
+"#,
+        mt.addr, bridge_key_path, relay.url, friend_npub
+    );
+
+    let cfg = Config::from_toml_str(&toml_cfg).unwrap();
+    let handle = daemon::start(cfg).await.unwrap();
+    assert_eq!(
+        handle.nostr_npub.as_deref(),
+        Some(bridge_persona.npub.as_str())
+    );
+
+    // Wait for startup NIP-78 linkage proof publication.
+    wait_until_async(Duration::from_secs(5), || async {
+        relay.events.lock().await.iter().any(|e| e.kind == 30078)
+    })
+    .await;
+
+    // 1. Real NIP-17 DM from friend -> Meshtastic
+    let wrap = gift_wrap(
+        &friend_sk,
+        &bridge_persona.public_key,
+        "hi from nostr app",
+        now_secs(),
+    )
+    .unwrap();
+    relay.publish(wrap).await;
+
+    wait_until_async(Duration::from_secs(5), || async {
+        !mt.received.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        mt.received.lock().await[0],
+        (friend_mt, 0, "[Friend] hi from nostr app".to_string())
+    );
+
+    // 2. Forged/corrupted kind 1059 wrap must be rejected and never sent to Meshtastic.
+    let mut bad_wrap = gift_wrap(
+        &friend_sk,
+        &bridge_persona.public_key,
+        "tampered",
+        now_secs(),
+    )
+    .unwrap();
+    bad_wrap.content.push('X');
+    relay.publish(bad_wrap).await;
+
+    // 3. Meshtastic reply -> NIP-17 gift wrap published to relay
+    mt.inject_dm(friend_mt, mt_self, 0x7701, "hi from radio");
+    wait_until_async(Duration::from_secs(5), || async {
+        relay
+            .events
+            .lock()
+            .await
+            .iter()
+            .filter(|e| e.kind == KIND_GIFT_WRAP)
+            .count()
+            >= 3
+    })
+    .await;
+
+    let mut unwrapped = None;
+    for ev in relay
+        .events
+        .lock()
+        .await
+        .iter()
+        .filter(|e| e.kind == KIND_GIFT_WRAP)
+    {
+        if let Ok(dm) = unwrap_gift_wrap(&friend_sk, ev) {
+            unwrapped = Some(dm);
+        }
+    }
+    let dm = unwrapped.expect("friend should unwrap reply from bridge");
+    assert_eq!(dm.pubkey, bridge_persona.public_key);
+    assert_eq!(dm.content, "[Friend] hi from radio");
+    assert_eq!(mt.received.lock().await.len(), 1);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_two_box_cross_country_mt_nostr_mc_with_derived_personas() {
+    let tmp = TempDir::new("cross-country");
+    let key_a_path = tmp.path().join("a.nsec");
+    let key_b_path = tmp.path().join("b.nsec");
+    let root_a = [0x12u8; 32];
+    let root_b = [0x34u8; 32];
+    write_owner_only(&key_a_path, &encode_nsec(&root_a));
+    write_owner_only(&key_b_path, &encode_nsec(&root_b));
+
+    let persona_a = NsecTreeRoot::from_nsec_bytes(&root_a)
+        .unwrap()
+        .derive_persona("intermesh", Some(0))
+        .unwrap();
+    let persona_b = NsecTreeRoot::from_nsec_bytes(&root_b)
+        .unwrap()
+        .derive_persona("intermesh", Some(0))
+        .unwrap();
+
+    let relay = FakeRelay::start().await;
+
+    // Box A: Meshtastic side
+    let mt_bridge_node = 0x1000_0001u32;
+    let user_a_handheld = 0x4000_0004u32;
+    let mt_a = FakeMeshtastic::start(mt_bridge_node).await;
+
+    // Box B: MeshCore side
+    let mc_bridge_pk = [0x88u8; 32];
+    let friend_b_mc = [0x99u8; 32];
+    let friend_b_prefix: [u8; 6] = friend_b_mc[..6].try_into().unwrap();
+    let mc_b = FakeMeshCore::start(mc_bridge_pk, vec![(friend_b_mc, "Bob".into())]).await;
+
+    let cfg_a = Config::from_toml_str(&format!(
+        r#"
+[meshtastic]
+host = {:?}
+send_gap_ms = 20
+
+[nostr]
+nsec_file = {:?}
+relays = [{:?}]
+allow_insecure_ws = true
+derive_persona = "intermesh"
+
+[[direct_routes]]
+name = "bob"
+meshtastic_node = "!40000004"
+nostr_npub = {:?}
+prefix = "[Bob] "
+"#,
+        mt_a.addr, key_a_path, relay.url, persona_b.npub
+    ))
+    .unwrap();
+
+    let cfg_b = Config::from_toml_str(&format!(
+        r#"
+[meshcore]
+host = {:?}
+send_gap_ms = 20
+
+[nostr]
+nsec_file = {:?}
+relays = [{:?}]
+allow_insecure_ws = true
+derive_persona = "intermesh"
+
+[[direct_routes]]
+name = "alice"
+meshcore_pubkey = {:?}
+nostr_npub = {:?}
+prefix = "[Alice] "
+"#,
+        mc_b.addr,
+        key_b_path,
+        relay.url,
+        hex_encode(&friend_b_mc),
+        persona_a.npub
+    ))
+    .unwrap();
+
+    let handle_a = daemon::start(cfg_a).await.unwrap();
+    let handle_b = daemon::start(cfg_b).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // User A handheld (Meshtastic) -> Box A -> Nostr Relay -> Box B -> Friend B (MeshCore)
+    mt_a.inject_dm(user_a_handheld, mt_bridge_node, 0x9001, "hello abroad");
+    wait_until_async(Duration::from_secs(6), || async {
+        !mc_b.received_dms.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        mc_b.received_dms.lock().await[0],
+        (friend_b_prefix, "[Alice] [Bob] hello abroad".to_string())
+    );
+
+    // Friend B (MeshCore) -> Box B -> Nostr Relay -> Box A -> User A handheld (Meshtastic)
+    mc_b.inject_dm_v3(friend_b_prefix, 1_700_000_900, "received loud and clear")
+        .await;
+    wait_until_async(Duration::from_secs(6), || async {
+        !mt_a.received.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        mt_a.received.lock().await[0],
+        (
+            user_a_handheld,
+            0,
+            "[Bob] [Alice] received loud and clear".to_string()
+        )
+    );
+
+    handle_a.shutdown().await.unwrap();
+    handle_b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_cli_keygen_derive_and_check_commands() {
+    let bin = env!("CARGO_BIN_EXE_intermesh");
+    let tmp = TempDir::new("cli-tests");
+    let root_path = tmp.path().join("root.nsec");
+    let child_path = tmp.path().join("child.nsec");
+
+    // 1. keygen --out
+    let keygen_out = Command::new(bin)
+        .args(["keygen", "--out"])
+        .arg(&root_path)
+        .output()
+        .expect("run keygen");
+    assert!(keygen_out.status.success(), "{:?}", keygen_out);
+    assert!(root_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&root_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 2. derive --persona intermesh --print-proof
+    let derive_out = Command::new(bin)
+        .args(["derive", "--persona", "intermesh", "--nsec-file"])
+        .arg(&root_path)
+        .args(["--out"])
+        .arg(&child_path)
+        .arg("--print-proof")
+        .output()
+        .expect("run derive");
+    assert!(derive_out.status.success(), "{:?}", derive_out);
+    let stdout = String::from_utf8_lossy(&derive_out.stdout);
+    assert!(stdout.contains("child_npub: npub1"));
+    assert!(stdout.contains("\"kind\":30078"));
+    assert!(child_path.exists());
+
+    // 3. check passes on live fake radios + relay
+    let mt = FakeMeshtastic::start(0x1000_0001).await;
+    let mc = FakeMeshCore::start([0x11u8; 32], Vec::new()).await;
+    let relay = FakeRelay::start().await;
+
+    let valid_cfg = tmp.path().join("valid.toml");
+    let friend_npub = encode_npub(&[0x77u8; 32]);
+    fs::write(
+        &valid_cfg,
+        format!(
+            r#"
+[meshtastic]
+host = {:?}
+
+[meshcore]
+host = {:?}
+
+[nostr]
+nsec_file = {:?}
+relays = [{:?}]
+allow_insecure_ws = true
+derive_persona = "intermesh"
+
+[[direct_routes]]
+name = "alice"
+meshtastic_node = "!20000002"
+meshcore_pubkey = "222222222222"
+nostr_npub = {:?}
+"#,
+            mt.addr, mc.addr, root_path, relay.url, friend_npub
+        ),
+    )
+    .unwrap();
+
+    // Run blocking std::process::Command inside spawn_blocking so tokio fake servers stay responsive.
+    let bin_owned = bin.to_string();
+    let valid_cfg_cl = valid_cfg.clone();
+    let check_ok = tokio::task::spawn_blocking(move || {
+        Command::new(&bin_owned)
+            .args(["check", "--config"])
+            .arg(&valid_cfg_cl)
+            .output()
+            .expect("run check")
+    })
+    .await
+    .unwrap();
+    let check_stdout = String::from_utf8_lossy(&check_ok.stdout);
+    assert!(check_ok.status.success(), "check stdout: {check_stdout}");
+    assert!(check_stdout.contains("[PASS] meshtastic:"));
+    assert!(check_stdout.contains("[PASS] meshcore:"));
+    assert!(check_stdout.contains("[PASS] nostr:"));
+
+    // 4. check fails on open 0644 permissions on nsec_file
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let check_perms = Command::new(bin)
+            .args(["check", "--config"])
+            .arg(&valid_cfg)
+            .output()
+            .expect("run check bad perms");
+        assert!(!check_perms.status.success());
+        let out = String::from_utf8_lossy(&check_perms.stdout);
+        assert!(out.contains("chmod 600"), "stdout: {out}");
+    }
+
+    // 5. check fails on unreachable TCP endpoint
+    let bad_cfg = tmp.path().join("unreachable.toml");
+    fs::write(
+        &bad_cfg,
+        r#"
+[meshtastic]
+host = "127.0.0.1:9"
+
+[meshcore]
+host = "127.0.0.1:9"
+
+[[channel_routes]]
+name = "ops"
+meshtastic_channel = 1
+meshcore_channel = 1
+"#,
+    )
+    .unwrap();
+    let check_fail = Command::new(bin)
+        .args(["check", "--config"])
+        .arg(&bad_cfg)
+        .output()
+        .expect("run check unreachable");
+    assert!(!check_fail.status.success());
+}
+
+#[tokio::test]
+async fn e2e_airtime_cap_and_chunk_limit_flood_protection() {
+    let mt_self = 0x1000_0001u32;
+    let alice_mt = 0x2000_0002u32;
+    let mc_self = [0x11u8; 32];
+    let alice_mc = [0x22u8; 32];
+
+    let mt = FakeMeshtastic::start(mt_self).await;
+    let mc = FakeMeshCore::start(mc_self, vec![(alice_mc, "Alice".into())]).await;
+
+    // Tight MeshCore airtime cap (~723ms per 88-byte DM) allows 1 DM and blocks the 2nd.
+    let toml_cfg = format!(
+        r#"
+[bridge]
+max_chunks = 2
+per_source_per_min = 20
+global_per_min = 50
+
+[meshtastic]
+host = {:?}
+send_gap_ms = 10
+
+[meshcore]
+host = {:?}
+send_gap_ms = 10
+airtime_cap_ms_per_hour = 900
+
+[[direct_routes]]
+name = "alice"
+meshtastic_node = "!20000002"
+meshcore_pubkey = {:?}
+"#,
+        mt.addr,
+        mc.addr,
+        hex_encode(&alice_mc)
+    );
+
+    let cfg = Config::from_toml_str(&toml_cfg).unwrap();
+    let handle = daemon::start(cfg).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 1. Oversize message (> 2 chunks of 160 bytes) is dropped by FormatError without sending.
+    mt.inject_dm(alice_mt, mt_self, 0xaa10, &"z".repeat(400));
+
+    // 2. Two short DMs: first fits within 350ms cap, second exceeds 350ms cap and is dropped.
+    mt.inject_dm(alice_mt, mt_self, 0xaa11, &"a".repeat(80));
+    mt.inject_dm(alice_mt, mt_self, 0xaa12, &"b".repeat(80));
+
+    wait_until_async(Duration::from_secs(5), || async {
+        !mc.received_dms.lock().await.is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(mc.received_dms.lock().await.len(), 1);
+    assert!(mc.received_dms.lock().await[0].1.contains(&"a".repeat(80)));
+
+    handle.shutdown().await.unwrap();
+}

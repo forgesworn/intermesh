@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/intermesh-core", "crates/intermesh"]
+members = ["crates/intermesh-core", "crates/intermesh-nostr", "crates/intermesh"]
 resolver = "2"
 
 [workspace.package]
@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.94"
 license = "MIT"
-authors = ["ForgeSworn"]
+authors = ["TheCryptoDonkey", "ForgeSworn"]
 repository = "https://github.com/forgesworn/intermesh"
 homepage = "https://github.com/forgesworn/intermesh"
 description = "Host-side bridge between Meshtastic, MeshCore, and Nostr"

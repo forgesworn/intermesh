@@ -9,4 +9,18 @@ repository.workspace = true
 description = "CLI daemon bridging Meshtastic, MeshCore, and Nostr"
 
 [dependencies]
-intermesh-core = { path = "../intermesh-core" }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+intermesh-core = { path = "../intermesh-core", features = ["serde"] }
+intermesh-nostr = { path = "../intermesh-nostr" }
+rand_core = { version = "0.6", features = ["getrandom"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+toml = "0.8"
+webpki-roots = "1"
+zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

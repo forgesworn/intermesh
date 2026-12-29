@@ -770,3 +770,212 @@ fn pure_translators_enforce_filtering_loop_prevention_and_ids() {
     let outbound_nostr = prepare_nostr_dm(bob, alice, 1_700_000_020, "[MT] ", "ok").unwrap();
     assert_eq!(outbound_nostr.content, "[MT] ok");
 }
+
+#[test]
+fn airtime_ledger_enforces_rolling_cap_and_clock_rollback() {
+    use intermesh_core::airtime::{
+        meshcore_charged_ms, meshtastic_charged_ms, meshtastic_longfast_us, AirtimeLedger,
+        RateLimiter, DEFAULT_CAP_MS_PER_HOUR, WINDOW_MS,
+    };
+
+    // Match LongFast reference formula (184 bytes -> 1787904 us -> 1967 ms with +10% margin).
+    assert_eq!(meshtastic_longfast_us(184), 1_787_904);
+    assert_eq!(meshtastic_charged_ms(184), 1967);
+    assert!(meshcore_charged_ms(160) > 100);
+
+    let mut ledger = AirtimeLedger::default();
+    assert!(ledger.reserve(1_000_000, 170_000, DEFAULT_CAP_MS_PER_HOUR));
+    assert!(!ledger.reserve(1_001_000, 20_000, DEFAULT_CAP_MS_PER_HOUR));
+
+    // Clock rollback must not clear existing reservations.
+    assert!(!ledger.reserve(500, 20_000, DEFAULT_CAP_MS_PER_HOUR));
+
+    // Advancing past WINDOW_MS expires the bucket.
+    assert!(ledger.reserve(1_000_000 + WINDOW_MS + 1, 20_000, DEFAULT_CAP_MS_PER_HOUR));
+
+    // Rate limiter enforces per-source and global caps.
+    let mut rl = RateLimiter::new(2, 3);
+    assert!(rl.allow("a", 10_000));
+    assert!(rl.allow("a", 10_100));
+    assert!(!rl.allow("a", 10_200)); // per-source hit
+    assert!(rl.allow("b", 10_300)); // global now 3
+    assert!(!rl.allow("c", 10_400)); // global hit
+    assert!(rl.allow("a", 71_000)); // past 60s window
+}
+
+#[test]
+fn dedup_cache_enforces_ttl_capacity_and_snapshot_restore() {
+    use intermesh_core::dedup::DedupCache;
+
+    let mut cache = DedupCache::new(60, 2);
+    assert!(cache.check_and_insert(Network::Meshtastic, "msg1", 1000));
+    assert!(!cache.check_and_insert(Network::Meshtastic, "msg1", 1010));
+    assert!(cache.check_and_insert(Network::MeshCore, "msg2", 1020));
+    // Inserting msg3 evicts oldest (msg1) due to max_entries=2.
+    assert!(cache.check_and_insert(Network::Nostr, "msg3", 1030));
+    assert!(!cache.contains(Network::Meshtastic, "msg1", 1030));
+
+    let snap = cache.snapshot();
+    // Restoring at clock rollback still honours high_water_secs and keeps m2/m3.
+    let mut restored = DedupCache::from_snapshot(snap.clone(), 60, 2, 10);
+    assert!(restored.contains(Network::MeshCore, "msg2", 10));
+    assert!(!restored.check_and_insert(Network::Nostr, "msg3", 1040));
+
+    // Restoring past TTL expires all entries.
+    let mut expired = DedupCache::from_snapshot(snap, 60, 2, 2000);
+    assert!(!expired.contains(Network::MeshCore, "msg2", 2000));
+}
+
+#[test]
+fn router_handles_dual_mode_routes_direction_dedup_and_caps() {
+    use intermesh_core::airtime::RateLimiter;
+    use intermesh_core::dedup::DedupCache;
+    use intermesh_core::model::{DirectMessage, TextMessage};
+    use intermesh_core::router::{
+        ChannelRoute, DirectRoute, Direction, DropReason, OutboundAction, RouteDecision, Router,
+    };
+
+    let alice_mt = 0x1111_2222u32;
+    let alice_mc = [0x44u8; 32];
+    let mut alice_mc_prefix = [0u8; 6];
+    alice_mc_prefix.copy_from_slice(&alice_mc[..6]);
+    let alice_nostr = [0x77u8; 32];
+
+    let direct_routes = vec![DirectRoute {
+        name: "alice".into(),
+        meshtastic_node: Some(alice_mt),
+        meshcore_pubkey: Some(alice_mc),
+        meshcore_prefix: Some(alice_mc_prefix),
+        nostr_pubkey: Some(alice_nostr),
+        prefix: "[Alice] ".into(),
+    }];
+
+    let channel_routes = vec![
+        ChannelRoute {
+            name: "ops".into(),
+            meshtastic_channel: 1,
+            meshcore_channel: 2,
+            direction: Direction::Both,
+            prefix: "[Ops] ".into(),
+        },
+        ChannelRoute {
+            name: "oneway".into(),
+            meshtastic_channel: 3,
+            meshcore_channel: 4,
+            direction: Direction::MtToMc,
+            prefix: "[1W] ".into(),
+        },
+    ];
+
+    let mut router = Router::new(
+        direct_routes,
+        channel_routes,
+        2,
+        DedupCache::new(300, 128),
+        RateLimiter::new(3, 10),
+    );
+
+    // 3-way DirectRoute from Meshtastic fans out to MeshCore and Nostr only (never back to Meshtastic).
+    let dm = Message::Direct(DirectMessage {
+        from: CanonicalId::Meshtastic(alice_mt),
+        to: CanonicalId::Meshtastic(0x9999_9999),
+        text: "hello".into(),
+        origin_net: Network::Meshtastic,
+        origin_msg_id: "pkt-1".into(),
+        rx_time: 100,
+    });
+    match router.route(&dm, 100_000) {
+        RouteDecision::Deliver(actions) => {
+            assert_eq!(
+                actions,
+                vec![
+                    OutboundAction::MeshCoreDm {
+                        pubkey_prefix: alice_mc_prefix,
+                        chunks: vec!["[Alice] hello".into()],
+                    },
+                    OutboundAction::NostrDm {
+                        recipient: alice_nostr,
+                        content: "[Alice] hello".into(),
+                    },
+                ]
+            );
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Duplicate drops.
+    assert_eq!(
+        router.route(&dm, 100_500),
+        RouteDecision::Dropped(DropReason::Duplicate)
+    );
+
+    // Unrouted sender returns NoRoute without consuming rate limit.
+    let stranger = Message::Direct(DirectMessage {
+        from: CanonicalId::Meshtastic(0xdead_0001),
+        to: CanonicalId::Meshtastic(0x9999_9999),
+        text: "stranger".into(),
+        origin_net: Network::Meshtastic,
+        origin_msg_id: "pkt-stranger".into(),
+        rx_time: 101,
+    });
+    assert_eq!(
+        router.route(&stranger, 101_000),
+        RouteDecision::Dropped(DropReason::NoRoute)
+    );
+
+    // Unidirectional channel check (MtToMc allows MT->MC, drops MC->MT as LoopPrevented).
+    let oneway_mc = Message::Text(TextMessage {
+        from: None,
+        channel: ChannelKey::Index(4),
+        text: "blocked reverse".into(),
+        origin_net: Network::MeshCore,
+        origin_msg_id: "mc-4".into(),
+        rx_time: 102,
+    });
+    assert_eq!(
+        router.route(&oneway_mc, 102_000),
+        RouteDecision::Dropped(DropReason::LoopPrevented)
+    );
+
+    // Oversize text exceeding max_chunks (2) returns FormatError.
+    let too_long = Message::Text(TextMessage {
+        from: Some(CanonicalId::Meshtastic(alice_mt)),
+        channel: ChannelKey::Index(1),
+        text: "x".repeat(400),
+        origin_net: Network::Meshtastic,
+        origin_msg_id: "pkt-long".into(),
+        rx_time: 103,
+    });
+    assert!(matches!(
+        router.route(&too_long, 103_000),
+        RouteDecision::Dropped(DropReason::FormatError(Error::ChunkLimitExceeded { .. }))
+    ));
+
+    // Bidirectional channel forwarding + rate-limit enforcement.
+    for i in 0..3 {
+        let m = Message::Text(TextMessage {
+            from: None,
+            channel: ChannelKey::Index(2),
+            text: format!("ch {i}"),
+            origin_net: Network::MeshCore,
+            origin_msg_id: format!("mc-ch-{i}"),
+            rx_time: 104 + i,
+        });
+        assert!(matches!(
+            router.route(&m, 104_000 + i),
+            RouteDecision::Deliver(_)
+        ));
+    }
+    let fourth = Message::Text(TextMessage {
+        from: None,
+        channel: ChannelKey::Index(2),
+        text: "ch 3".into(),
+        origin_net: Network::MeshCore,
+        origin_msg_id: "mc-ch-3".into(),
+        rx_time: 107,
+    });
+    assert_eq!(
+        router.route(&fourth, 107_000),
+        RouteDecision::Dropped(DropReason::RateLimited)
+    );
+}

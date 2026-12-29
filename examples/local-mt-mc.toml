@@ -1,0 +1,42 @@
+# Example Wave 1 configuration: bridge one local Meshtastic radio and one local
+# MeshCore companion radio on the same host (no internet, no Nostr relays).
+
+[bridge]
+state_file = "/var/lib/intermesh/state.json"
+max_chunks = 3
+dedup_ttl_secs = 172800
+dedup_max_entries = 2048
+per_source_per_min = 6
+global_per_min = 20
+log_format = "text"
+
+[meshtastic]
+serial = "/dev/ttyUSB0"
+# Or use TCP API: host = "127.0.0.1:4403"
+hop_limit = 3
+want_ack = true
+ignore_via_mqtt = true
+send_gap_ms = 2500
+airtime_cap_ms_per_hour = 180000
+
+[meshcore]
+serial = "/dev/ttyUSB1"
+# Or use companion Wi-Fi TCP: host = "192.168.1.50:5000"
+send_gap_ms = 1500
+airtime_cap_ms_per_hour = 180000
+app_name = "intermesh"
+
+# Bridge direct messages with a specific contact across both radios.
+[[direct_routes]]
+name = "alice"
+meshtastic_node = "!20000002"
+meshcore_pubkey = "222222222222"
+prefix = "[Alice] "
+
+# Bridge one private Meshtastic channel with one private MeshCore channel.
+[[channel_routes]]
+name = "ops"
+meshtastic_channel = 1
+meshcore_channel = 1
+direction = "both" # "both", "mt_to_mc", or "mc_to_mt"
+prefix = "[Ops] "
