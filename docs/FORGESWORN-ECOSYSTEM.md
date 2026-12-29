@@ -38,7 +38,7 @@ See [examples/wok-private-relay.toml](../examples/wok-private-relay.toml).
 
 ## 3. Deterministic persona keys (`nsec-tree`)
 
-`intermesh` implements `nsec-tree` v1.5.1 parity in [intermesh-nostr](../crates/intermesh-nostr/src/identity.rs) alongside the TypeScript ([nsec-tree](https://github.com/forgesworn/nsec-tree)), CLI ([nsec-tree-cli](https://github.com/forgesworn/nsec-tree-cli)), and Python ([nsec-tree-py](https://github.com/forgesworn/nsec-tree-py)) packages:
+`intermesh` implements `nsec-tree` Protocol v1.2 parity (`v1.6.0` stable + `v1.7.0-alpha.2` frozen vectors) in [intermesh-nostr](../crates/intermesh-nostr/src/identity.rs) alongside the TypeScript ([nsec-tree](https://github.com/forgesworn/nsec-tree)), CLI ([nsec-tree-cli](https://github.com/forgesworn/nsec-tree-cli)), and Python ([nsec-tree-py](https://github.com/forgesworn/nsec-tree-py)) packages:
 
 - Identical root secret + persona (`"intermesh"`) + index (`0`) yields the exact same `npub` and `nsec` across Rust, TypeScript, Python, and CLI tools.
 - Optional NIP-78 (`kind:30078`) full linkage proofs let peers cryptographically verify that your unattended radio bridge belongs to your main identity while keeping the root key offline.

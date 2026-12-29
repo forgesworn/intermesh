@@ -2,6 +2,13 @@
 
 All notable changes to `intermesh` are recorded in this file.
 
+## [0.2.3] - 2026-12-29
+
+### Added
+- Upgraded clean-room `nsec-tree` implementation in `intermesh-nostr` to Protocol v1.2 (`v1.6.0` stable + `v1.7.0-alpha.2` frozen vectors): added `RENDEZVOUS_PURPOSE`, `NsecTreeRoot::derive_rendezvous`, `NsecTreeRoot::derive_from_identity`, and all 14 frozen Signet vault test vectors.
+- Aligned raw `validate_purpose` vs `validate_proof_purpose` rules with canonical `nsec-tree` (allowing `|` in raw purposes while rejecting `|` and control characters in linkage proof purposes).
+- Configured Forge CI (`.forge/ci`) to run `ci/check.sh` on the offline `forge-rust-public` builder with locked `Cargo.lock` dependency provisioning.
+
 ## [0.2.2] - 2026-12-29
 
 ### Fixed

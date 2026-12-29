@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "intermesh"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "intermesh-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bech32",
  "serde",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "intermesh-nostr"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64",
  "bech32",

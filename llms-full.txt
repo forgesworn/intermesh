@@ -4,7 +4,7 @@
 
 Repository: https://github.com/forgesworn/intermesh
 Primary mirror: Forge -> GitHub (`forgesworn/intermesh`)
-Crate version: `0.2.0` | Rust MSRV: `1.94` | Licence: `MIT`
+Crate version: `0.2.3` | Rust MSRV: `1.94` | Licence: `MIT`
 
 ---
 
@@ -16,7 +16,7 @@ Crate version: `0.2.0` | Rust MSRV: `1.94` | Licence: `MIT`
 - Bridging a local Meshtastic radio and a local MeshCore companion radio offline on one host (Mac, Raspberry Pi, or Linux box) with no internet or MQTT.
 - Exposing one local radio to a personal NIP-17 Nostr phone client via a dedicated `nsec-tree` persona key.
 - Linking two distant local meshes across countries using end-to-end NIP-44 encrypted, NIP-17 gift-wrapped Nostr DMs between `intermesh` hosts.
-- Embedding clean-room Meshtastic protobuf wire codecs, MeshCore companion codecs, EU 868 airtime accounting, or `nsec-tree` v1.5.1 primitives in Rust.
+- Embedding clean-room Meshtastic protobuf wire codecs, MeshCore companion codecs, EU 868 airtime accounting, or `nsec-tree` Protocol v1.2 primitives in Rust.
 
 **Do not use `intermesh` when:**
 - Expecting one physical LoRa radio to speak both Meshtastic and MeshCore simultaneously (they use different frequencies, bandwidths, spreading factors, and wire framing; two radios are required on a local MT <-> MC host).
@@ -58,7 +58,7 @@ intermesh --help | -h
 
 **CLI behaviours to remember:**
 - `keygen --out <file>` creates missing parent directories, enforces `O_CREAT | O_EXCL` (`create_new(true)`) with Unix mode `0o600` (fails if file exists), prints `npub: npub1...`, and prints `nsec:` only if `--print-nsec` is passed (or if `--out` is omitted).
-- `derive` defaults `--index` to `0`, derives via `nsec-tree` v1.5.1, prints `master_npub:`, `persona: <name> (index <n>)`, `child_npub:`, and when `--print-proof` is set prints `nip78_proof_event: <JSON>` (a signed kind `30078` event anchored under the master root pubkey).
+- `derive` defaults `--index` to `0`, derives via `nsec-tree` Protocol v1.2 (`v1.6.0` stable compatible), prints `master_npub:`, `persona: <name> (index <n>)`, `child_npub:`, and when `--print-proof` is set prints `nip78_proof_event: <JSON>` (a signed kind `30078` event anchored under the master root pubkey).
 - `check` runs in order: config load + `normalize_paths()` + `validate()`, `StateStore::open`, Meshtastic `probe`, MeshCore `probe` + dynamic `route.meshcore_channel < max_channels` validation, and Nostr `probe` (derives key + tests WebSocket handshake to each URL in `relays`).
 
 ---
@@ -310,7 +310,7 @@ prefix = "[UK] "
 ### Nostr Backbone (`intermesh-nostr`)
 - Encryption: NIP-44 v2 (`nip44_encrypt`, `nip44_decrypt`).
 - Direct messages: NIP-17 (`kind:1059` gift wrap -> `kind:13` seal -> `kind:14` rumor DM, `gift_wrap`, `unwrap_gift_wrap`). Outbound message `origin_msg_id` uses rumor/event SHA-256 ID; only DMs from matching configured `nostr_npub` routes are forwarded.
-- Sub-identities: `nsec-tree` v1.5.1 compatible (`NsecTreeRoot::from_nsec`, `HMAC-SHA256(nsec, "nsec-tree-root")`, persona derivation, plus optional NIP-78 `kind:30078` full/blind linkage proofs with tag `d = "nsec-tree:<...>"`).
+- Sub-identities: `nsec-tree` Protocol v1.2 compatible (`NsecTreeRoot::from_nsec`, `HMAC-SHA256(nsec, "nsec-tree-root")`, persona, `derive_rendezvous`, `derive_from_identity`, plus optional NIP-78 `kind:30078` full/blind linkage proofs with tag `d = "nsec-tree:<...>"`).
 - Relay discovery: `parse_nip65_relays` extracts `(read_relays, write_relays)` from `kind:10002` events; outbound publisher dynamically spawns workers for discovered read relays of the recipient when `use_nip65 = true`.
 
 ### Chunking, Deduplication, Rate Limits, and EU 868 Airtime

@@ -26,7 +26,7 @@ pub use event::{
 pub use identity::{
     create_blind_proof, create_full_proof, decode_nsec, encode_nsec, from_nip78_event,
     generate_secret, pubkey_from_secret, to_nip78_unsigned_event, verify_proof, DerivedIdentity,
-    LinkageProof, NsecTreeRoot, UnsignedNip78Event,
+    LinkageProof, NsecTreeRoot, UnsignedNip78Event, RENDEZVOUS_PURPOSE,
 };
 pub use nip17::{gift_wrap, gift_wrap_with_params, unwrap_gift_wrap};
 pub use nip44::{

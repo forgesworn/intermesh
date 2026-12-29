@@ -1,4 +1,5 @@
-//! Deterministic Nostr sub-identity derivation (`nsec-tree` v1.5.1 compatible)
+//! Deterministic Nostr sub-identity derivation (`nsec-tree` Protocol v1.2,
+//! compatible with `v1.6.0` stable and `v1.7.0-alpha.2` frozen vectors)
 //! and NIP-78 linkage proofs.
 
 use bech32::primitives::decode::CheckedHrpstring;
@@ -22,6 +23,9 @@ const DOMAIN_PREFIX: &[u8] = b"nsec-tree\0";
 const NSEC_ROOT_LABEL: &[u8] = b"nsec-tree-root";
 const MAX_PURPOSE_BYTES: usize = 255;
 const NSEC_TREE_D_PREFIX: &str = "nsec-tree:";
+
+/// Purpose string for root-only rendezvous identity derivation (`nsec-tree` v1.6.0).
+pub const RENDEZVOUS_PURPOSE: &str = "rendezvous";
 
 /// Encodes a 32-byte secret key as lowercase NIP-19 `nsec1...`, wrapped in `Zeroizing`.
 #[must_use]
@@ -162,6 +166,21 @@ impl NsecTreeRoot {
         validate_persona_name(name)?;
         let purpose = format!("nostr:persona:{name}");
         self.derive(&purpose, index.unwrap_or(0))
+    }
+
+    /// Derives the root-only rendezvous child identity (`purpose = "rendezvous"`).
+    pub fn derive_rendezvous(&self, index: Option<u32>) -> Result<DerivedIdentity, NostrError> {
+        self.derive(RENDEZVOUS_PURPOSE, index.unwrap_or(0))
+    }
+
+    /// Derives a child identity from an already-derived identity (two-level hierarchy).
+    pub fn derive_from_identity(
+        parent: &DerivedIdentity,
+        purpose: &str,
+        index: u32,
+    ) -> Result<DerivedIdentity, NostrError> {
+        let intermediate = Self::from_nsec_bytes(parent.secret_key())?;
+        intermediate.derive(purpose, index)
     }
 }
 
@@ -422,9 +441,6 @@ fn validate_purpose(purpose: &str) -> Result<(), NostrError> {
             "purpose must not contain null bytes",
         ));
     }
-    if purpose.contains('|') {
-        return Err(NostrError::InvalidPurpose("purpose must not contain '|'"));
-    }
     if purpose.trim().is_empty() {
         return Err(NostrError::InvalidPurpose(
             "purpose must not be whitespace-only",
@@ -435,6 +451,11 @@ fn validate_purpose(purpose: &str) -> Result<(), NostrError> {
 
 fn validate_proof_purpose(purpose: &str) -> Result<(), NostrError> {
     validate_purpose(purpose)?;
+    if purpose.contains('|') {
+        return Err(NostrError::InvalidPurpose(
+            "purpose in linkage proof must not contain '|'",
+        ));
+    }
     if contains_control_char(purpose) {
         return Err(NostrError::InvalidPurpose(
             "purpose in linkage proof must not contain control characters",

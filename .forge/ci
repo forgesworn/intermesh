@@ -1,1 +1,2 @@
-job check forge-rust ci/check.sh
+job check forge-rust-public ci/check.sh
+packages check Cargo.lock
