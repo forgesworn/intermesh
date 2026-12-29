@@ -4,7 +4,7 @@
 
 Repository: https://github.com/forgesworn/intermesh
 Primary mirror: Forge -> GitHub (`forgesworn/intermesh`)
-Crate version: `0.1.0` | Rust MSRV: `1.94` | Licence: `MIT`
+Crate version: `0.1.1` | Rust MSRV: `1.94` | Licence: `MIT`
 
 ---
 
@@ -20,7 +20,7 @@ Crate version: `0.1.0` | Rust MSRV: `1.94` | Licence: `MIT`
 
 **Do not use `intermesh` when:**
 - Expecting one physical LoRa radio to speak both Meshtastic and MeshCore simultaneously (they use different frequencies, bandwidths, spreading factors, and wire framing; two radios are required on a local MT <-> MC host).
-- Expecting MQTT brokering, telemetry/GPS forwarding, AI extensions, or offline LoRa Nostr event sync (out of scope in `0.1.0`).
+- Expecting MQTT brokering, telemetry/GPS forwarding, AI extensions, or offline LoRa Nostr event sync (out of scope in `0.1.x`).
 - Running serial connections natively on Windows (`crates/intermesh/src/stream.rs` serial opening requires Unix `termios`; TCP `host = "..."` works cross-platform).
 
 ---
@@ -337,7 +337,7 @@ cargo test --workspace --locked
 
 ---
 
-## 9. Verification Status & Honest Caveats (`0.1.0`)
+## 9. Verification Status & Honest Caveats (`0.1.x`)
 
 - **Automated workspace tests:** `intermesh-core` vector tests (10), `intermesh-nostr` tests (5), `intermesh` integration E2E tests (fake TCP radios + in-process NIP-01 relay + dynamic `max_channels` + config/tilde tests), and `config` unit tests pass on Linux and macOS CI.
 - **Physical radio bench verified:**
