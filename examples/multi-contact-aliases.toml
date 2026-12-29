@@ -1,0 +1,48 @@
+# Multi-contact @alias addressing across Meshtastic, MeshCore, and Nostr,
+# plus opt-in coarse position and telemetry forwarding.
+# Send DMs like "@alice hello" or "@bob: battery check" from any configured endpoint.
+
+[bridge]
+state_file = "~/.local/state/intermesh/aliases-state.json"
+max_chunks = 3
+log_format = "text"
+
+[meshtastic]
+serial = "/dev/cu.usbserial-0001"
+hop_limit = 3
+want_ack = true
+ignore_via_mqtt = true
+send_gap_ms = 2500
+airtime_cap_ms_per_hour = 180000
+# Position and telemetry forwarding stay off by default for OPSEC; opt in here:
+forward_position = true
+position_precision_decimals = 2
+forward_telemetry = true
+
+[meshcore]
+serial = "/dev/cu.usbmodem101"
+send_gap_ms = 1500
+airtime_cap_ms_per_hour = 180000
+app_name = "intermesh"
+
+[nostr]
+nsec_file = "~/.config/intermesh/bridge.nsec"
+relays = ["wss://relay.example.org"]
+use_nip65 = true
+
+[[contacts]]
+alias = "operator"
+meshtastic_node = "!11223344"
+nostr_npub = "npub13sp7q3awvrqpa9p2svm7w8ghudghlnrraekwl7qh8w7j8747vjwskvzy2u"
+prefix = "[Op] "
+
+[[contacts]]
+alias = "alice"
+meshcore_pubkey = "deadbeef0001"
+prefix = "[Alice] "
+
+[[contacts]]
+alias = "bob"
+meshtastic_node = "!55667788"
+nostr_npub = "npub1ehzv62sphgdc4lfjnxmxcwx3xpp6rxktdp7rxnc9yl8l4arykdeqyfhrxy"
+prefix = "[Bob] "

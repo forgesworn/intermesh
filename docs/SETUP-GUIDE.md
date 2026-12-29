@@ -23,12 +23,14 @@ Meshtastic and MeshCore use incompatible LoRa radio parameters and packet format
 
 ## 2. Install pre-built binaries, Docker, or build from source
 
-### Pre-built binaries (Linux & macOS)
+### Pre-built tarballs & Debian packages (Linux & macOS)
 
-Release tarballs for `x86_64` and `arm64` include `SHA256SUMS.txt` and GitHub build provenance attestations (`scripts/install.sh` verifies the SHA-256 digest before installing into `~/.local/bin`):
+Release tarballs for `x86_64` and `arm64`, plus native `.deb` packages (`amd64` and `arm64` for Debian, Ubuntu, and Raspberry Pi OS), include `SHA256SUMS.txt` and GitHub build provenance attestations (`scripts/install.sh` verifies the SHA-256 digest before installing into `~/.local/bin`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/forgesworn/intermesh/main/scripts/install.sh | sh
+# or on Debian / Ubuntu / Raspberry Pi OS (with attested release .deb):
+sudo dpkg -i intermesh_<version>_arm64.deb
 ```
 
 ### Install from crates.io
@@ -236,6 +238,9 @@ Set **exactly one** of `serial` or `host`.
 | `hop_limit` | integer | `3` | Outbound LoRa hop limit |
 | `want_ack` | bool | `true` | Request Meshtastic ACK on outbound packets |
 | `ignore_via_mqtt` | bool | `true` | Drop inbound `via_mqtt = true` packets to avoid loops |
+| `forward_position` | bool | `false` | Opt-in forwarding for `POSITION_APP` GPS fixes |
+| `position_precision_decimals` | integer | `2` | Coordinate rounding (`0..=6`; default `2` ~ 1.1 km for OPSEC) |
+| `forward_telemetry` | bool | `false` | Opt-in forwarding for `TELEMETRY_APP` battery, voltage, and environment readings |
 | `send_gap_ms` | integer | `2500` | Minimum pacing gap between outbound Meshtastic packets |
 | `airtime_cap_ms_per_hour` | integer | `180000` | Rolling 62-minute airtime cap (default 5% for bridge, leaving headroom inside EU 10%) |
 
@@ -267,10 +272,11 @@ Set **exactly one** of `nsec_file` or `nsec_env`.
 | `publish_retries` | integer | `3` | Retry count when publishing NIP-17 gift wraps (`>= 1`) |
 | `since_lookback_secs` | integer | `300` | Minimum lookback floor is 48 hours (`172800` s) to cover NIP-59 wrap jitter |
 
-### `[[direct_routes]]` and `[[channel_routes]]`
+### `[[contacts]]`, `[[direct_routes]]`, and `[[channel_routes]]`
 
-At least one route entry across `[[direct_routes]]` or `[[channel_routes]]` is required.
+At least one route entry across `[[direct_routes]]`, `[[channel_routes]]`, `[[kithmoot_routes]]`, or two `[[contacts]]` entries is required.
 
+- `[[contacts]]`: multi-contact `@alias` addressing across endpoints (`alias` matching `[A-Za-z0-9_-]{1,32}`, plus one or more of `meshtastic_node`, `meshcore_pubkey`, `nostr_npub`, and optional sender `prefix`). Any authorised peer messaging `@<alias> <text>` or `@<alias>: <text>` routes directly to that contact without broadcasting to unrelated peers. See [examples/multi-contact-aliases.toml](../examples/multi-contact-aliases.toml).
 - `[[direct_routes]]`: `name` (required), plus **at least two** of `meshtastic_node` (`"!deadbeef"`), `meshcore_pubkey` (12 or 64 lowercase hex chars), and `nostr_npub` (`"npub1..."`), plus optional `prefix` (defaults to `"[<name>] "`).
 - `[[channel_routes]]`: `name`, `meshtastic_channel` (`u32`), `meshcore_channel` (`u8`, checked `< max_channels` by `intermesh check`), optional `direction` (`"both"`, `"mt_to_mc"`, or `"mc_to_mt"`), and optional `prefix`. Requires both `[meshtastic]` and `[meshcore]`.
 
@@ -332,4 +338,4 @@ tail -f /tmp/intermesh.out.log /tmp/intermesh.err.log
 - **Plaintext boundary on the bridge host:** The host running `intermesh` decrypts incoming NIP-17 gift wraps and writes text to local radio streams (and vice versa). Protect the bridge host accordingly.
 - **Nostr hop privacy and NIP-42:** Internet hops use NIP-44 v2 encryption inside NIP-17 gift wraps (`kind:1059`). Only enable `allow_nip42_auth = true` for private relays you trust (such as your own **Wok** relay). For ForgeSworn KithMoot room bridging, see [docs/FORGESWORN-ECOSYSTEM.md](FORGESWORN-ECOSYSTEM.md).
 - **TOML `[nostr]` `allow_nip42_auth` and `[kithmoot]` / `[[kithmoot_routes]]`:** See [examples/wok-private-relay.toml](../examples/wok-private-relay.toml), [examples/kithmoot-room-bridge.toml](../examples/kithmoot-room-bridge.toml), and `llms-full.txt` for all fields.
-- **Verification scope (`v0.2.2`):** Automated unit, vector, doc-test, robustness (`robustness.rs`), and E2E suites cover codecs, routing, airtime/dedup state, `SIGTERM`, `Wok` NIP-42 `AUTH`, `KithMoot` `stdio` bridging, and mock-radio/NIP-01 sessions across Linux and macOS. Physical hardware bench runs verified both live 4-radio offline Mode 1 bidirectional LoRa bridging across two physical Meshtastic radios (`EU_868 LongFast`) and two physical MeshCore `Heltec V4 OLED` (`v1.19.0`, `EU/UK Narrow`) radios (`meshcore_send_confirmed`, `status --json` dedup/airtime, `SIGTERM` state flush) and cross-host NIP-17/44 bridging with restart deduplication.
+- **Verification scope (`v0.3.0`):** Automated unit, vector, doc-test, robustness (`robustness.rs`), and E2E suites cover codecs (including clean-room `Position` and `Telemetry` decoders), multi-contact `@alias` routing, airtime/dedup state, `SIGTERM`, `Wok` NIP-42 `AUTH`, `KithMoot` `stdio` bridging, and mock-radio/NIP-01 sessions across Linux and macOS. Physical hardware bench runs verified both live 4-radio offline Mode 1 bidirectional LoRa bridging across two physical Meshtastic radios (`EU_868 LongFast`) and two physical MeshCore `Heltec V4 OLED` (`v1.19.0`, `EU/UK Narrow`) radios (`meshcore_send_confirmed`, `status --json` dedup/airtime, `SIGTERM` state flush) and cross-host NIP-17/44 bridging with restart deduplication.

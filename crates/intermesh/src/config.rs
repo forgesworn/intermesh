@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use zeroize::Zeroizing;
 use intermesh_core::airtime::DEFAULT_CAP_MS_PER_HOUR;
 use intermesh_core::model::CanonicalId;
 use intermesh_core::router::{
-    ChannelRoute, DirectRoute, Direction, KithMootDirection, KithMootRoute,
+    ChannelRoute, Contact, DirectRoute, Direction, KithMootDirection, KithMootRoute,
 };
 use intermesh_core::wire::nostr::{decode_npub, encode_npub};
 use intermesh_nostr::event::{is_allowed_relay_url, sign_event, NostrEvent};
@@ -27,6 +28,7 @@ pub struct Config {
     pub meshcore: Option<MeshcoreConfig>,
     pub nostr: Option<NostrConfig>,
     pub kithmoot: Option<KithMootConfig>,
+    pub contacts: Vec<ContactConfig>,
     pub direct_routes: Vec<DirectRouteConfig>,
     pub channel_routes: Vec<ChannelRouteConfig>,
     pub kithmoot_routes: Vec<KithMootRouteConfig>,
@@ -75,6 +77,9 @@ pub struct MeshtasticConfig {
     pub ignore_via_mqtt: bool,
     pub send_gap_ms: u64,
     pub airtime_cap_ms_per_hour: u64,
+    pub forward_position: bool,
+    pub position_precision_decimals: u8,
+    pub forward_telemetry: bool,
 }
 
 impl Default for MeshtasticConfig {
@@ -87,6 +92,9 @@ impl Default for MeshtasticConfig {
             ignore_via_mqtt: true,
             send_gap_ms: 2500,
             airtime_cap_ms_per_hour: DEFAULT_CAP_MS_PER_HOUR,
+            forward_position: false,
+            position_precision_decimals: 2,
+            forward_telemetry: false,
         }
     }
 }
@@ -207,6 +215,16 @@ fn default_kithmoot_channel() -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ContactConfig {
+    pub alias: String,
+    pub meshtastic_node: Option<String>,
+    pub meshcore_pubkey: Option<String>,
+    pub nostr_npub: Option<String>,
+    pub prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DirectRouteConfig {
     pub name: String,
     pub meshtastic_node: Option<String>,
@@ -312,6 +330,11 @@ impl Config {
             if mt.airtime_cap_ms_per_hour == 0 {
                 return Err("meshtastic.airtime_cap_ms_per_hour must be greater than 0".into());
             }
+            if mt.position_precision_decimals > 6 {
+                return Err(
+                    "meshtastic.position_precision_decimals must be between 0 and 6".into(),
+                );
+            }
         }
         if let Some(mc) = &self.meshcore {
             validate_link_endpoint("meshcore", mc.serial.as_deref(), mc.host.as_deref())?;
@@ -376,12 +399,14 @@ impl Config {
             }
         }
 
+        let contacts = self.build_contacts()?;
         if self.direct_routes.is_empty()
             && self.channel_routes.is_empty()
             && self.kithmoot_routes.is_empty()
+            && contacts.len() < 2
         {
             return Err(
-                "at least one [[direct_routes]], [[channel_routes]], or [[kithmoot_routes]] entry is required"
+                "at least one route ([[direct_routes]], [[channel_routes]], [[kithmoot_routes]]) or two [[contacts]] entries are required"
                     .into(),
             );
         }
@@ -389,6 +414,83 @@ impl Config {
         let _ = self.build_routes()?;
         let _ = self.build_kithmoot_routes()?;
         Ok(())
+    }
+
+    pub fn build_contacts(&self) -> Result<Vec<Contact>, String> {
+        let mut seen = HashSet::with_capacity(self.contacts.len());
+        let mut contacts = Vec::with_capacity(self.contacts.len());
+        for c in &self.contacts {
+            let alias_bytes = c.alias.as_bytes();
+            if c.alias.is_empty()
+                || alias_bytes.len() > 32
+                || !alias_bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+            {
+                return Err(format!(
+                    "contact alias '{}' must be 1..=32 ASCII characters matching [A-Za-z0-9_-]",
+                    c.alias
+                ));
+            }
+            if !seen.insert(c.alias.to_ascii_lowercase()) {
+                return Err(format!("duplicate contact alias '{}'", c.alias));
+            }
+            let mt_node = match &c.meshtastic_node {
+                Some(raw) => {
+                    if self.meshtastic.is_none() {
+                        return Err(format!(
+                            "contact '{}' names meshtastic_node without [meshtastic]",
+                            c.alias
+                        ));
+                    }
+                    Some(parse_meshtastic_node(raw)?)
+                }
+                None => None,
+            };
+            let (mc_full, mc_prefix) = match &c.meshcore_pubkey {
+                Some(raw) => {
+                    if self.meshcore.is_none() {
+                        return Err(format!(
+                            "contact '{}' names meshcore_pubkey without [meshcore]",
+                            c.alias
+                        ));
+                    }
+                    parse_meshcore_key(raw)?
+                }
+                None => (None, None),
+            };
+            let nostr_pk = match &c.nostr_npub {
+                Some(raw) => {
+                    if self.nostr.is_none() {
+                        return Err(format!(
+                            "contact '{}' names nostr_npub without [nostr]",
+                            c.alias
+                        ));
+                    }
+                    Some(parse_nostr_npub(raw)?)
+                }
+                None => None,
+            };
+            if mt_node.is_none() && mc_full.is_none() && mc_prefix.is_none() && nostr_pk.is_none() {
+                return Err(format!(
+                    "contact '{}' must configure at least one endpoint",
+                    c.alias
+                ));
+            }
+            let prefix = c
+                .prefix
+                .clone()
+                .unwrap_or_else(|| format!("[{}] ", c.alias));
+            contacts.push(Contact {
+                alias: c.alias.clone(),
+                meshtastic_node: mt_node,
+                meshcore_pubkey: mc_full,
+                meshcore_prefix: mc_prefix,
+                nostr_pubkey: nostr_pk,
+                prefix,
+            });
+        }
+        Ok(contacts)
     }
 
     pub fn build_routes(&self) -> Result<(Vec<DirectRoute>, Vec<ChannelRoute>), String> {

@@ -15,33 +15,37 @@ A clean-room, MIT-licensed Rust bridge connecting **Meshtastic**, **MeshCore**, 
 
 ## Features
 
-- **Offline single-host LoRa bridge (`[meshtastic]` + `[meshcore]`):** attach one Meshtastic radio and one MeshCore companion radio to a Raspberry Pi, Linux box, or Mac (USB serial or TCP) to bridge 1:1 DMs and private channels with no internet required.
+- **Offline single-host LoRa bridge (`[meshtastic]` + `[meshcore]`):** attach one Meshtastic radio and one MeshCore companion radio to a Raspberry Pi, Linux box, or Mac (USB serial or TCP) to bridge 1:1 DMs, multi-contact `@alias` routes (`[[contacts]]`), and private channels with no internet required.
+- **Opt-in Meshtastic position & telemetry forwarding:** optionally forward compact battery, voltage, environment sensor readings, and precision-capped GPS fixes (`forward_position = false`, `position_precision_decimals = 2`, `forward_telemetry = false` by default for OPSEC).
 - **Cross-country Nostr DM backhaul (`NIP-17` / `NIP-44` v2 / `NIP-65`):** connect distant local meshes over user-chosen `wss://` relays with gift-wrapped, sealed, end-to-end encrypted direct messages.
 - **Compartmentalised cryptographic identity (`nsec-tree` Protocol v1.2):** keep your root `nsec` offline and derive bridge persona or `rendezvous` keys (`derive_rendezvous`, `derive_from_identity`, compatible with `v1.6.0` stable and `v1.7.0-alpha.2` frozen vectors) with optional signed `kind:30078` (`NIP-78`) linkage proofs (`intermesh derive`).
 - **ForgeSworn ecosystem native:** bridges **KithMoot** encrypted room chat (`kithmoot-agent --brain stdio`, clean `leave` on shutdown, Keeper `--nudge` alerts) and authenticates cleanly to private **Wok** relays via opt-in `NIP-42` `AUTH` (`allow_nip42_auth = true`).
 - **Clean-room MIT wire codecs:** native Meshtastic `0x94 0xC3` framing (`v2.8.4` wire reference) and MeshCore v1/v3 binary framing (`companion-v1.19.0`) with zero GPL-3.0 code, zero generated protobuf bindings, and zero `unsafe` outside a single documented `termios`/`ioctl` serial block.
 - **EU 868 duty-cycle and loop protection:** rolling hourly airtime ledger (`airtime_cap_ms_per_hour`), TTL + bounded deduplication persisted atomically to owner-only (`0600`) storage, per-source/global rate limits, `SIGTERM`/`SIGINT` state flush, WebSocket keepalive, and dynamic MeshCore contact refresh.
 - **Operator diagnostics and machine JSON:** `ports`, `probe`, `check --verbose`, `status`, `init`, `keygen`, and `derive` all support `--json` for scripting and unattended monitoring.
-- **Verified distribution and supply chain:** 4-platform Linux/macOS release tarballs with `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify`), plus CI enforcement via `cargo audit` and `cargo deny`.
+- **Verified distribution and supply chain:** 4-platform Linux/macOS release tarballs plus `.deb` packages (`amd64` / `arm64`) with `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify`), plus CI enforcement via `cargo audit` and `cargo deny`.
 
 ## How `intermesh` compares
 
 | Project | Networks | Cross-internet backbone | Identity model | Testing & supply chain | Licence |
 |---|---|---|---|---|---|
-| **intermesh** | **Meshtastic + MeshCore + Nostr + KithMoot** | User-chosen Nostr `wss://` / Wok NIP-42 (zero MQTT) | Deterministic `nsec-tree` (`npub`) + `NIP-78` proofs | 34 workspace + 4 doc tests, live LoRa proof, `cargo audit`, `cargo deny`, SLSA tarballs | **MIT** |
-| **Akita (AMMB)** | Meshtastic + MeshCore | None (local USB only) | Text prefix | Unit/integration tests | GPL-3.0 |
+| **intermesh** | **Meshtastic + MeshCore + Nostr + KithMoot** | User-chosen Nostr `wss://` / Wok NIP-42 (zero MQTT) | Deterministic `nsec-tree` (`npub`) + `NIP-78` proofs, `@alias` routing | 38 workspace + 4 doc tests, live LoRa proof, `cargo audit`, `cargo deny`, `.deb` + SLSA tarballs | **MIT** |
+| **RelayFabric** | Reticulum/LXMF, Signal, Meshtastic, MeshCore, Nostr, Bitchat | Multi-process IPC + MQTT (uses MQTT for Meshtastic) | Gateway identity / sealed routing | Packaged `.deb`, web UI, cosign | Apache-2.0 |
+| **Akita (AMMB)** | Meshtastic + MeshCore | None (local USB only) / MQTT | Text prefix | Unit/integration tests | GPL-3.0 |
+| **hoplink** | Meshtastic + MeshCore + Discord | Discord webhooks | Display name | Hardware-tested suite | Unspecified |
 | **MESH-API** | Meshtastic + MeshCore + AI bots | Discord / Telegram / MQTT brokers | Node IDs | Limited automated coverage | GPL-3.0 |
 | **noshtastic** | Meshtastic + Nostr | None (offline LoRa negentropy sync) | Raw `npub` (note focus) | Minimal | GPL-3.0 |
-| **Roadstr** | MeshCore + Nostr (road events) | Nostr relays | `npub` | Single-purpose app | None / custom |
+| **roadbeacon** | MeshCore + Nostr (road events) | Nostr relays | `npub` | Single-purpose app | Unlicense |
 
 Choose `intermesh` when you want a permissive MIT static binary that keeps both radios completely stock, bridges local RF offline **or** spans continents over encrypted `NIP-17` Nostr DMs without MQTT, protects your root identity with `nsec-tree`, and connects directly to `KithMoot` and `Wok`.
 
 ## Quick start (5 steps)
 
 ```sh
-# 1. Install the attested binary into ~/.local/bin (Linux or macOS), or install from crates.io
+# 1. Install the attested binary into ~/.local/bin (Linux or macOS), Debian .deb, or crates.io
 curl -fsSL https://raw.githubusercontent.com/forgesworn/intermesh/main/scripts/install.sh | sh
 # or: cargo install intermesh --locked
+# or on Debian/Ubuntu/Raspberry Pi: sudo dpkg -i intermesh_<version>_<amd64|arm64>.deb
 
 # 2. Discover attached USB radios without opening serial ports
 intermesh ports
@@ -82,7 +86,7 @@ See [docs/SETUP-GUIDE.md](docs/SETUP-GUIDE.md) for full hardware setup (Linux `/
 
 ## Current verification scope
 
-- **Automated workspace & security checks:** `34` workspace tests (`11` core vector, `2` core robustness fuzz tests, `7` Nostr/identity tests, `13` E2E tests, `1` config unit test) and `4` doc-tests pass on Linux and macOS CI alongside `cargo audit` (0 advisories) and `cargo deny check`.
+- **Automated workspace & security checks:** `38` workspace tests (`13` core vector, `2` core robustness fuzz tests, `7` Nostr/identity tests, `15` E2E tests, `1` config unit test) and `4` doc-tests pass on Linux and macOS CI alongside `cargo audit` (0 advisories) and `cargo deny check`.
 - **Offline Mode 1 4-radio bidirectional RF bench pass (verified on physical radios):** live end-to-end LoRa RF bridging across two physical Meshtastic radios (peer <-> bridge on `EU_868 LongFast` `869.525 MHz`) and two physical MeshCore `Heltec V4 OLED` (`v1.19.0`) radios (bridge <-> peer on `EU/UK Narrow` `869.618 MHz`) with zero Nostr and zero internet (`[bench] mc2mt-ota-v021` received on Meshtastic at `SNR +5.0 dB / RSSI -22 dBm`; `[bench] mt2mc-ota-v021` received on MeshCore at `SNR +14.25 dB` with `meshcore_send_confirmed` delivery confirmation, persisted dedup/airtime in `status --json`, and clean `SIGTERM` flush).
 - **Cross-host NIP-17 RF bench pass:** live bidirectional `EU_868 LongFast` LoRa DM bridging across two hosts over Nostr NIP-17/44 plus persisted restart deduplication.
 

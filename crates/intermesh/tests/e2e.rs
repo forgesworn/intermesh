@@ -25,7 +25,8 @@ use intermesh_core::wire::meshcore::{
     RESP_SELF_INFO, RESP_SENT, TXT_TYPE_PLAIN,
 };
 use intermesh_core::wire::meshtastic::{
-    self, pb, Deframer as MtDeframer, BROADCAST, PORT_TEXT_MESSAGE_APP,
+    self, pb, Deframer as MtDeframer, BROADCAST, PORT_POSITION_APP, PORT_TELEMETRY_APP,
+    PORT_TEXT_MESSAGE_APP,
 };
 use intermesh_core::wire::nostr::encode_npub;
 use intermesh_nostr::event::{verify_event, NostrEvent, KIND_AUTH, KIND_GIFT_WRAP};
@@ -116,7 +117,7 @@ where
 struct FakeMeshtastic {
     addr: String,
     received: Arc<Mutex<Vec<(u32, u32, String)>>>,
-    inject_tx: mpsc::UnboundedSender<(u32, u32, u32, u32, String)>,
+    inject_tx: mpsc::UnboundedSender<(u32, u32, u32, u32, u32, Vec<u8>)>,
     drop_tx: broadcast::Sender<()>,
     conns: Arc<AtomicUsize>,
 }
@@ -127,7 +128,8 @@ impl FakeMeshtastic {
         let addr = listener.local_addr().unwrap().to_string();
         let received = Arc::new(Mutex::new(Vec::new()));
         let received_cl = received.clone();
-        let (inject_tx, mut inject_rx) = mpsc::unbounded_channel::<(u32, u32, u32, u32, String)>();
+        let (inject_tx, mut inject_rx) =
+            mpsc::unbounded_channel::<(u32, u32, u32, u32, u32, Vec<u8>)>();
         let (drop_tx, _) = broadcast::channel::<()>(8);
         let drop_tx_cl = drop_tx.clone();
         let (fan_tx, _) = broadcast::channel::<Vec<u8>>(64);
@@ -137,10 +139,10 @@ impl FakeMeshtastic {
 
         // Build injected FromRadio frames and broadcast to active socket.
         tokio::spawn(async move {
-            while let Some((from, to, channel, pkt_id, text)) = inject_rx.recv().await {
+            while let Some((from, to, channel, pkt_id, portnum, payload)) = inject_rx.recv().await {
                 let mut data = Vec::new();
-                pb::uint(&mut data, 1, u64::from(PORT_TEXT_MESSAGE_APP));
-                pb::bytes(&mut data, 2, text.as_bytes());
+                pb::uint(&mut data, 1, u64::from(portnum));
+                pb::bytes(&mut data, 2, &payload);
                 let mut pkt = Vec::new();
                 pb::fixed32(&mut pkt, 1, from);
                 pb::fixed32(&mut pkt, 2, to);
@@ -275,13 +277,39 @@ impl FakeMeshtastic {
     }
 
     fn inject_dm(&self, from: u32, to: u32, pkt_id: u32, text: &str) {
-        let _ = self.inject_tx.send((from, to, 0, pkt_id, text.to_string()));
+        let _ = self.inject_tx.send((
+            from,
+            to,
+            0,
+            pkt_id,
+            PORT_TEXT_MESSAGE_APP,
+            text.as_bytes().to_vec(),
+        ));
     }
 
     fn inject_channel(&self, from: u32, channel: u32, pkt_id: u32, text: &str) {
+        let _ = self.inject_tx.send((
+            from,
+            BROADCAST,
+            channel,
+            pkt_id,
+            PORT_TEXT_MESSAGE_APP,
+            text.as_bytes().to_vec(),
+        ));
+    }
+
+    fn inject_port(
+        &self,
+        from: u32,
+        to: u32,
+        channel: u32,
+        pkt_id: u32,
+        portnum: u32,
+        payload: Vec<u8>,
+    ) {
         let _ = self
             .inject_tx
-            .send((from, BROADCAST, channel, pkt_id, text.to_string()));
+            .send((from, to, channel, pkt_id, portnum, payload));
     }
 }
 
@@ -1502,6 +1530,10 @@ async fn e2e_shipped_examples_and_tilde_expansion_validate() {
         ("meshcore-nostr", "examples/meshcore-nostr.toml"),
         ("kithmoot-room-bridge", "examples/kithmoot-room-bridge.toml"),
         ("wok-private-relay", "examples/wok-private-relay.toml"),
+        (
+            "multi-contact-aliases",
+            "examples/multi-contact-aliases.toml",
+        ),
     ] {
         let raw = fs::read_to_string(repo_root.join(rel_path)).expect("read example");
         let cfg_path = tmp.path().join(format!("{name}.toml"));
@@ -1995,4 +2027,239 @@ prefix = "[Room] "
     );
     assert!(captured.contains("[Room] from lora radio"), "{captured}");
     assert!(captured.contains("\"op\":\"leave\""), "{captured}");
+}
+
+#[tokio::test]
+async fn e2e_multi_contact_alias_addressing_across_mt_mc_and_nostr() {
+    let tmp = TempDir::new("alias-contacts");
+    let nsec_path = tmp.path().join("bridge.nsec");
+    let bridge_sk = generate_secret();
+    let bridge_pk = pubkey_from_secret(&bridge_sk).unwrap();
+    write_owner_only(&nsec_path, &format!("{}\n", *encode_nsec(&bridge_sk)));
+
+    let nostr_bob_sk = generate_secret();
+    let nostr_bob_pk = pubkey_from_secret(&nostr_bob_sk).unwrap();
+    let nostr_bob_npub = encode_npub(&nostr_bob_pk);
+
+    let mt_self = 0x1000_0001u32;
+    let op_mt = 0x2000_0010u32;
+    let mc_self = [0x11u8; 32];
+    let alice_mc = [0x22u8; 32];
+    let mut alice_mc_prefix = [0u8; 6];
+    alice_mc_prefix.copy_from_slice(&alice_mc[..6]);
+
+    let mt = FakeMeshtastic::start(mt_self).await;
+    let mc = FakeMeshCore::start(mc_self, vec![(alice_mc, "Alice".into())]).await;
+    let relay = FakeRelay::start().await;
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[meshtastic]
+host = {:?}
+send_gap_ms = 20
+
+[meshcore]
+host = {:?}
+send_gap_ms = 20
+
+[nostr]
+nsec_file = {:?}
+allow_insecure_ws = true
+use_nip65 = false
+relays = [{:?}]
+
+[[contacts]]
+alias = "op"
+meshtastic_node = "!20000010"
+prefix = "[Op] "
+
+[[contacts]]
+alias = "alice"
+meshcore_pubkey = {:?}
+prefix = "[Alice] "
+
+[[contacts]]
+alias = "bob"
+nostr_npub = {:?}
+prefix = "[Bob] "
+"#,
+        mt.addr,
+        mc.addr,
+        nsec_path,
+        relay.url,
+        hex_encode(&alice_mc),
+        nostr_bob_npub
+    ))
+    .unwrap();
+
+    let handle = daemon::start(cfg).await.unwrap();
+    wait_until(Duration::from_secs(5), || {
+        mt.conns.load(Ordering::SeqCst) >= 1 && mc.conns.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // 1. Unauthorised Meshtastic stranger addressing @alice must be dropped.
+    mt.inject_dm(0xdead_0007, mt_self, 0xc001, "@alice spoof");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(mc.received_dms.lock().await.is_empty());
+
+    // 2. Authorised Meshtastic @alice DM reaches Alice on MeshCore with [Op] prefix.
+    mt.inject_dm(op_mt, mt_self, 0xc002, "@alice check gate");
+    wait_until_async(Duration::from_secs(5), || async {
+        !mc.received_dms.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        mc.received_dms.lock().await[0],
+        (alice_mc_prefix, "[Op] check gate".to_string())
+    );
+
+    // 3. Alice on MeshCore sends "@bob: hello phone" -> reaches Bob over Nostr NIP-17.
+    mc.inject_dm_v3(alice_mc_prefix, 1_700_000_010, "@bob: hello phone")
+        .await;
+    wait_until_async(Duration::from_secs(5), || async {
+        relay
+            .events
+            .lock()
+            .await
+            .iter()
+            .any(|e| e.kind == KIND_GIFT_WRAP)
+    })
+    .await;
+    let wrap = relay
+        .events
+        .lock()
+        .await
+        .iter()
+        .find(|e| e.kind == KIND_GIFT_WRAP)
+        .unwrap()
+        .clone();
+    let dm = unwrap_gift_wrap(&nostr_bob_sk, &wrap).unwrap();
+    assert_eq!(dm.pubkey, bridge_pk);
+    assert_eq!(dm.content, "[Alice] hello phone");
+
+    // 4. Bob on Nostr replies "@op: acknowledged" -> reaches operator on Meshtastic.
+    let reply_wrap = gift_wrap(&nostr_bob_sk, &bridge_pk, "@op: acknowledged", now_secs()).unwrap();
+    relay.publish(reply_wrap).await;
+    wait_until_async(Duration::from_secs(5), || async {
+        !mt.received.lock().await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        mt.received.lock().await[0],
+        (op_mt, 0, "[Bob] acknowledged".to_string())
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_opt_in_meshtastic_position_and_telemetry_forwarding() {
+    let mt_self = 0x1000_0001u32;
+    let alice_mt = 0x2000_0002u32;
+    let mc_self = [0x11u8; 32];
+    let alice_mc = [0x22u8; 32];
+    let mut alice_mc_prefix = [0u8; 6];
+    alice_mc_prefix.copy_from_slice(&alice_mc[..6]);
+
+    let mut pos_buf = Vec::new();
+    pb::fixed32(&mut pos_buf, 1, 515_073_509i32 as u32);
+    pb::fixed32(&mut pos_buf, 2, (-1_277_583i32) as u32);
+    pb::uint(&mut pos_buf, 3, 45);
+
+    let mut dm_buf = Vec::new();
+    pb::uint(&mut dm_buf, 1, 91);
+    pb::fixed32(&mut dm_buf, 2, 4.12f32.to_bits());
+    let mut tel_buf = Vec::new();
+    pb::bytes(&mut tel_buf, 2, &dm_buf);
+
+    // 1. Default config drops position & telemetry even when channel route is active.
+    let mt_off = FakeMeshtastic::start(mt_self).await;
+    let mc_off = FakeMeshCore::start(mc_self, vec![(alice_mc, "Alice".into())]).await;
+    let cfg_off = Config::from_toml_str(&format!(
+        r#"
+[meshtastic]
+host = {:?}
+send_gap_ms = 20
+
+[meshcore]
+host = {:?}
+send_gap_ms = 20
+
+[[channel_routes]]
+name = "ops"
+meshtastic_channel = 1
+meshcore_channel = 2
+prefix = "[Ops] "
+"#,
+        mt_off.addr, mc_off.addr
+    ))
+    .unwrap();
+    let h_off = daemon::start(cfg_off).await.unwrap();
+    wait_until(Duration::from_secs(5), || {
+        mt_off.conns.load(Ordering::SeqCst) >= 1 && mc_off.conns.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    mt_off.inject_port(
+        alice_mt,
+        BROADCAST,
+        1,
+        0xd001,
+        PORT_POSITION_APP,
+        pos_buf.clone(),
+    );
+    mt_off.inject_port(
+        alice_mt,
+        BROADCAST,
+        1,
+        0xd002,
+        PORT_TELEMETRY_APP,
+        tel_buf.clone(),
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(mc_off.received_channels.lock().await.is_empty());
+    h_off.shutdown().await.unwrap();
+
+    // 2. Opt-in config forwards 2-decimal rounded position + device metrics to MeshCore.
+    let mt_on = FakeMeshtastic::start(mt_self).await;
+    let mc_on = FakeMeshCore::start(mc_self, vec![(alice_mc, "Alice".into())]).await;
+    let cfg_on = Config::from_toml_str(&format!(
+        r#"
+[meshtastic]
+host = {:?}
+send_gap_ms = 20
+forward_position = true
+position_precision_decimals = 2
+forward_telemetry = true
+
+[meshcore]
+host = {:?}
+send_gap_ms = 20
+
+[[channel_routes]]
+name = "ops"
+meshtastic_channel = 1
+meshcore_channel = 2
+prefix = "[Ops] "
+"#,
+        mt_on.addr, mc_on.addr
+    ))
+    .unwrap();
+    let h_on = daemon::start(cfg_on).await.unwrap();
+    wait_until(Duration::from_secs(5), || {
+        mt_on.conns.load(Ordering::SeqCst) >= 1 && mc_on.conns.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    mt_on.inject_port(alice_mt, BROADCAST, 1, 0xd003, PORT_POSITION_APP, pos_buf);
+    mt_on.inject_port(alice_mt, BROADCAST, 1, 0xd004, PORT_TELEMETRY_APP, tel_buf);
+
+    wait_until_async(Duration::from_secs(5), || async {
+        mc_on.received_channels.lock().await.len() >= 2
+    })
+    .await;
+    let chs = mc_on.received_channels.lock().await.clone();
+    assert_eq!(chs[0], (2, "[Ops] [pos] 51.51,-0.13 alt=45m".to_string()));
+    assert_eq!(chs[1], (2, "[Ops] [tel] bat=91% 4.12V".to_string()));
+    h_on.shutdown().await.unwrap();
 }

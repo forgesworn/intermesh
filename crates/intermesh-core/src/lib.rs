@@ -24,6 +24,10 @@ pub use dedup::{DedupCache, DedupEntry, DedupSnapshot};
 pub use error::Error;
 pub use model::{CanonicalId, ChannelKey, DirectMessage, Message, Network, TextMessage};
 pub use router::{
-    ChannelRoute, DirectRoute, Direction, DropReason, KithMootDirection, KithMootRoute,
-    OutboundAction, RouteDecision, Router,
+    parse_alias_address, ChannelRoute, Contact, DirectRoute, Direction, DropReason,
+    KithMootDirection, KithMootRoute, OutboundAction, RouteDecision, Router,
+};
+pub use wire::meshtastic::{
+    format_position, format_telemetry, parse_position, parse_telemetry, DeviceMetrics,
+    EnvironmentMetrics, MeshtasticPosition, MeshtasticTelemetry, PORT_TELEMETRY_APP,
 };

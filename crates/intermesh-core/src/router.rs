@@ -38,6 +38,94 @@ pub struct KithMootRoute {
     pub prefix: String,
 }
 
+/// A configured multi-contact `@alias` entry addressable across bridged networks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contact {
+    pub alias: String,
+    pub meshtastic_node: Option<u32>,
+    pub meshcore_pubkey: Option<[u8; 32]>,
+    pub meshcore_prefix: Option<[u8; 6]>,
+    pub nostr_pubkey: Option<[u8; 32]>,
+    pub prefix: String,
+}
+
+impl Contact {
+    fn matches_sender(&self, id: &CanonicalId) -> bool {
+        endpoint_matches(
+            id,
+            self.meshtastic_node,
+            self.meshcore_pubkey.as_ref(),
+            self.meshcore_prefix.as_ref(),
+            self.nostr_pubkey.as_ref(),
+        )
+    }
+
+    fn effective_meshcore_prefix(&self) -> Option<[u8; 6]> {
+        resolve_mc_prefix(self.meshcore_prefix, self.meshcore_pubkey)
+    }
+}
+
+/// Parses an `@alias body` or `@alias: body` prefix for multi-contact direct routing.
+#[must_use]
+pub fn parse_alias_address(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix('@')?;
+    let bytes = rest.as_bytes();
+    let mut alias_end = 0usize;
+    while alias_end < bytes.len()
+        && alias_end < 32
+        && (bytes[alias_end].is_ascii_alphanumeric()
+            || bytes[alias_end] == b'-'
+            || bytes[alias_end] == b'_')
+    {
+        alias_end += 1;
+    }
+    if alias_end == 0 || alias_end >= bytes.len() {
+        return None;
+    }
+    let next = bytes[alias_end];
+    let after_sep = if next == b':' {
+        &rest[alias_end + 1..]
+    } else if next.is_ascii_whitespace() {
+        &rest[alias_end..]
+    } else {
+        return None;
+    };
+    let body = after_sep.trim_start();
+    if body.is_empty() {
+        return None;
+    }
+    Some((&rest[..alias_end], body))
+}
+
+fn endpoint_matches(
+    id: &CanonicalId,
+    mt: Option<u32>,
+    mc_full: Option<&[u8; 32]>,
+    mc_prefix: Option<&[u8; 6]>,
+    nostr: Option<&[u8; 32]>,
+) -> bool {
+    match id {
+        CanonicalId::Meshtastic(n) => mt == Some(*n),
+        CanonicalId::MeshCoreFull(full) => {
+            mc_full == Some(full) || mc_prefix.is_some_and(|prefix| full[..6] == *prefix)
+        }
+        CanonicalId::MeshCorePrefix(prefix) => {
+            mc_prefix == Some(prefix) || mc_full.is_some_and(|full| full[..6] == *prefix)
+        }
+        CanonicalId::Nostr(pk) => nostr == Some(pk),
+    }
+}
+
+fn resolve_mc_prefix(prefix: Option<[u8; 6]>, full: Option<[u8; 32]>) -> Option<[u8; 6]> {
+    prefix.or_else(|| {
+        full.map(|k| {
+            let mut p = [0u8; 6];
+            p.copy_from_slice(&k[..6]);
+            p
+        })
+    })
+}
+
 /// A configured 1:1 person/endpoint route spanning up to all three networks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectRoute {
@@ -51,34 +139,17 @@ pub struct DirectRoute {
 
 impl DirectRoute {
     fn matches_sender(&self, id: &CanonicalId) -> bool {
-        match id {
-            CanonicalId::Meshtastic(n) => self.meshtastic_node == Some(*n),
-            CanonicalId::MeshCoreFull(full) => {
-                if self.meshcore_pubkey == Some(*full) {
-                    return true;
-                }
-                self.meshcore_prefix
-                    .is_some_and(|prefix| full[..6] == prefix)
-            }
-            CanonicalId::MeshCorePrefix(prefix) => {
-                if self.meshcore_prefix == Some(*prefix) {
-                    return true;
-                }
-                self.meshcore_pubkey
-                    .is_some_and(|full| full[..6] == *prefix)
-            }
-            CanonicalId::Nostr(pk) => self.nostr_pubkey == Some(*pk),
-        }
+        endpoint_matches(
+            id,
+            self.meshtastic_node,
+            self.meshcore_pubkey.as_ref(),
+            self.meshcore_prefix.as_ref(),
+            self.nostr_pubkey.as_ref(),
+        )
     }
 
     fn effective_meshcore_prefix(&self) -> Option<[u8; 6]> {
-        self.meshcore_prefix.or_else(|| {
-            self.meshcore_pubkey.map(|full| {
-                let mut prefix = [0u8; 6];
-                prefix.copy_from_slice(&full[..6]);
-                prefix
-            })
-        })
+        resolve_mc_prefix(self.meshcore_prefix, self.meshcore_pubkey)
     }
 }
 
@@ -170,6 +241,7 @@ pub struct Router {
     direct_routes: Vec<DirectRoute>,
     channel_routes: Vec<ChannelRoute>,
     kithmoot_routes: Vec<KithMootRoute>,
+    contacts: Vec<Contact>,
     max_chunks: usize,
     dedup: DedupCache,
     rate_limiter: RateLimiter,
@@ -189,6 +261,7 @@ impl Router {
             direct_routes,
             channel_routes,
             kithmoot_routes: Vec::new(),
+            contacts: Vec::new(),
             max_chunks: max_chunks.max(1),
             dedup,
             rate_limiter,
@@ -199,6 +272,13 @@ impl Router {
     #[must_use]
     pub fn with_kithmoot_routes(mut self, kithmoot_routes: Vec<KithMootRoute>) -> Self {
         self.kithmoot_routes = kithmoot_routes;
+        self
+    }
+
+    /// Attaches configured multi-contact `@alias` endpoints to this router.
+    #[must_use]
+    pub fn with_contacts(mut self, contacts: Vec<Contact>) -> Self {
+        self.contacts = contacts;
         self
     }
 
@@ -230,6 +310,16 @@ impl Router {
     }
 
     fn route_direct(&mut self, dm: &DirectMessage, now_ms: u64, now_secs: u64) -> RouteDecision {
+        if let Some((raw_alias, body)) = parse_alias_address(&dm.text) {
+            if let Some(target) = self
+                .contacts
+                .iter()
+                .find(|c| c.alias.eq_ignore_ascii_case(raw_alias))
+            {
+                return self.route_contact_dm(dm, target.clone(), body, now_ms, now_secs);
+            }
+        }
+
         let matches: Vec<&DirectRoute> = self
             .direct_routes
             .iter()
@@ -303,6 +393,69 @@ impl Router {
             } else {
                 DropReason::NoRoute
             });
+        }
+
+        let source_key = dm.from.to_string();
+        if !self.rate_limiter.allow(&source_key, now_ms) {
+            return RouteDecision::Dropped(DropReason::RateLimited);
+        }
+
+        self.dedup
+            .check_and_insert(dm.origin_net, &dm.origin_msg_id, now_secs);
+        RouteDecision::Deliver(actions)
+    }
+
+    fn route_contact_dm(
+        &mut self,
+        dm: &DirectMessage,
+        target: Contact,
+        body: &str,
+        now_ms: u64,
+        now_secs: u64,
+    ) -> RouteDecision {
+        let sender_contact = self.contacts.iter().find(|c| c.matches_sender(&dm.from));
+        let sender_route = self
+            .direct_routes
+            .iter()
+            .find(|r| r.matches_sender(&dm.from));
+        if sender_contact.is_none() && sender_route.is_none() {
+            return RouteDecision::Dropped(DropReason::NoRoute);
+        }
+
+        let sender_prefix = sender_contact
+            .map(|c| c.prefix.clone())
+            .or_else(|| sender_route.map(|r| r.prefix.clone()))
+            .unwrap_or_else(|| format!("[{}] ", dm.from));
+
+        let mut actions = Vec::new();
+        if let Some(to) = target.meshtastic_node {
+            if CanonicalId::Meshtastic(to) != dm.from {
+                match prepare_meshtastic_dm(&sender_prefix, body, self.max_chunks) {
+                    Ok(chunks) => actions.push(OutboundAction::MeshtasticDm { to, chunks }),
+                    Err(e) => return RouteDecision::Dropped(DropReason::FormatError(e)),
+                }
+            }
+        }
+        if let Some(prefix_bytes) = target.effective_meshcore_prefix() {
+            if dm.from.meshcore_prefix() != Some(prefix_bytes) {
+                match prepare_meshcore_dm(&sender_prefix, body, self.max_chunks) {
+                    Ok(chunks) => actions.push(OutboundAction::MeshCoreDm {
+                        pubkey_prefix: prefix_bytes,
+                        chunks,
+                    }),
+                    Err(e) => return RouteDecision::Dropped(DropReason::FormatError(e)),
+                }
+            }
+        }
+        if let Some(recipient) = target.nostr_pubkey {
+            if CanonicalId::Nostr(recipient) != dm.from {
+                let content = format_prefixed(&sender_prefix, body);
+                actions.push(OutboundAction::NostrDm { recipient, content });
+            }
+        }
+
+        if actions.is_empty() {
+            return RouteDecision::Dropped(DropReason::LoopPrevented);
         }
 
         let source_key = dm.from.to_string();

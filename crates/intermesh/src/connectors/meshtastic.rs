@@ -236,6 +236,9 @@ async fn run_session(
     let gap = Duration::from_millis(cfg.send_gap_ms);
     let translate_opts = MeshtasticTranslateOptions {
         ignore_via_mqtt: cfg.ignore_via_mqtt,
+        forward_position: cfg.forward_position,
+        position_precision_decimals: cfg.position_precision_decimals,
+        forward_telemetry: cfg.forward_telemetry,
     };
     let mut shutdown = shutdown_rx.clone();
 

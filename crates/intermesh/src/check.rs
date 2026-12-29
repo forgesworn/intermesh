@@ -218,25 +218,45 @@ fn warn_missing_meshcore_contacts(
 ) -> (usize, usize) {
     let mut checked = 0usize;
     let mut missing = 0usize;
+    let mut check_prefix = |kind: &str,
+                            name: &str,
+                            mc_prefix: Option<[u8; 6]>,
+                            mc_full: Option<[u8; 32]>| {
+        let prefix = if let Some(p) = mc_prefix {
+            hex_encode(&p)
+        } else if let Some(full) = mc_full {
+            hex_encode(&full[..6])
+        } else {
+            return;
+        };
+        checked += 1;
+        if !info.contacts.iter().any(|c| c.pubkey_prefix == prefix) {
+            missing += 1;
+            let msg = format!(
+                "meshcore: {kind} '{name}' prefix {prefix} not found in companion contact list (outbound DMs require peer contact first)"
+            );
+            lines.push(format!("[WARN] {msg}"));
+            warnings.push(msg);
+        }
+    };
     if let Ok((direct, _)) = cfg.build_routes() {
         for route in direct {
-            let prefix = if let Some(p) = route.meshcore_prefix {
-                hex_encode(&p)
-            } else if let Some(full) = route.meshcore_pubkey {
-                hex_encode(&full[..6])
-            } else {
-                continue;
-            };
-            checked += 1;
-            if !info.contacts.iter().any(|c| c.pubkey_prefix == prefix) {
-                missing += 1;
-                let msg = format!(
-                    "meshcore: direct route '{}' prefix {prefix} not found in companion contact list (outbound DMs require peer contact first)",
-                    route.name
-                );
-                lines.push(format!("[WARN] {msg}"));
-                warnings.push(msg);
-            }
+            check_prefix(
+                "direct route",
+                &route.name,
+                route.meshcore_prefix,
+                route.meshcore_pubkey,
+            );
+        }
+    }
+    if let Ok(contacts) = cfg.build_contacts() {
+        for contact in contacts {
+            check_prefix(
+                "contact",
+                &contact.alias,
+                contact.meshcore_prefix,
+                contact.meshcore_pubkey,
+            );
         }
     }
     (checked, missing)

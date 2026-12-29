@@ -3,7 +3,9 @@ use intermesh_core::chunk::chunk_text;
 use intermesh_core::dedup::DedupCache;
 use intermesh_core::model::Network;
 use intermesh_core::wire::meshcore::{self, parse_response, Deframer as McDeframer};
-use intermesh_core::wire::meshtastic::{self, parse_from_radio, Deframer as MtDeframer};
+use intermesh_core::wire::meshtastic::{
+    self, parse_from_radio, parse_position, parse_telemetry, Deframer as MtDeframer,
+};
 
 struct Rng(u64);
 
@@ -38,6 +40,8 @@ fn robustness_wire_parsers_and_deframers_never_panic_on_fuzzed_inputs() {
 
         // Direct packet parsers must only yield Ok or clean Err, never panic.
         let _ = parse_from_radio(&sample);
+        let _ = parse_position(&sample);
+        let _ = parse_telemetry(&sample);
         let _ = parse_response(&sample);
 
         // Feed arbitrary noise and partial headers through stream deframers.

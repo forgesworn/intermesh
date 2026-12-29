@@ -49,11 +49,11 @@ Exit codes: `0` success, `1` config/startup/check error, `2` CLI argument usage 
 TOML config uses `#[serde(deny_unknown_fields)]` across every section:
 
 - `[bridge]`: `state_file` (atomic `0600` JSON), `max_chunks` (`3`, `1..=10`), `dedup_ttl_secs` (`172800`), `dedup_max_entries` (`2048`), `per_source_per_min` (`6`), `global_per_min` (`20`), `log_format` (`"text"` or `"json"`).
-- `[meshtastic]` (optional): `serial` or `host`, `hop_limit` (`3`), `want_ack` (`true`), `ignore_via_mqtt` (`true`), `send_gap_ms` (`2500`), `airtime_cap_ms_per_hour` (`180000`).
+- `[meshtastic]` (optional): `serial` or `host`, `hop_limit` (`3`), `want_ack` (`true`), `ignore_via_mqtt` (`true`), `forward_position` (`false`), `position_precision_decimals` (`2`, max `6`), `forward_telemetry` (`false`), `send_gap_ms` (`2500`), `airtime_cap_ms_per_hour` (`180000`).
 - `[meshcore]` (optional): `serial` or `host`, `send_gap_ms` (`1500`), `airtime_cap_ms_per_hour` (`180000`), `app_name` (`"intermesh"`).
 - `[nostr]` (optional): `nsec_file` (`0600`) or `nsec_env`, explicit `relays = ["wss://..."]`, `allow_insecure_ws` (`false`), `allow_nip42_auth` (`false`), `derive_persona`, `publish_linkage_proof` (`false`), `use_nip65` (`true`), `publish_retries` (`3`), `since_lookback_secs` (`300`).
 - `[kithmoot]` (optional): `command` argv array (no shell), optional `link_file` (`0600`) or `link_env` (`KITHMOOT_LINK`), optional `workdir`, `send_gap_ms` (`500`).
-- Routes: at least one `[[direct_routes]]`, `[[channel_routes]]`, or `[[kithmoot_routes]]`.
+- Routes: at least one `[[direct_routes]]`, `[[channel_routes]]`, `[[kithmoot_routes]]`, or two `[[contacts]]` entries (`@alias` multi-contact routing).
 
 Leading `~/` in `bridge.state_file`, `nostr.nsec_file`, `kithmoot.link_file`, and `kithmoot.workdir` expands against `HOME`; always use absolute paths inside `systemd` or `launchd` units.
 
@@ -62,7 +62,7 @@ Leading `~/` in `bridge.state_file`, `nostr.nsec_file`, `kithmoot.link_file`, an
 - Two physical radios are required to bridge Meshtastic and MeshCore locally because their LoRa modem presets differ.
 - Heltec V4 boards have an external PA: keep MeshCore `tx_power <= 10` dBm, and run a hardware reset (`esptool --after watchdog-reset`) after changing LoRa params.
 - Enable `allow_nip42_auth = true` only on trusted/self-hosted relays (such as Wok).
-- Verification scope: 38 automated checks (34 workspace tests + 4 doc-tests) pass alongside `cargo audit`, `cargo deny check`, and `./scripts/check-licences.sh` on Linux and macOS; live 4-radio offline Mode 1 bidirectional LoRa bridging (two Meshtastic radios on `EU_868 LongFast` <-> two `Heltec V4 OLED` MeshCore `v1.19.0` radios on `EU/UK Narrow` with verified TX/RX in both directions, `meshcore_send_confirmed`, and clean `SIGTERM` flush) and cross-host NIP-17 bridging verified on physical radios.
+- Verification scope: 42 automated checks (38 workspace tests + 4 doc-tests) pass alongside `cargo audit`, `cargo deny check`, and `./scripts/check-licences.sh` on Linux and macOS; releases include 4-platform SLSA-attested tarballs plus Debian `.deb` packages (`amd64`/`arm64`); live 4-radio offline Mode 1 bidirectional LoRa bridging (two Meshtastic radios on `EU_868 LongFast` <-> two `Heltec V4 OLED` MeshCore `v1.19.0` radios on `EU/UK Narrow` with verified TX/RX in both directions, `meshcore_send_confirmed`, and clean `SIGTERM` flush) and cross-host NIP-17 bridging verified on physical radios.
 
 ## Author, support, and licence
 
@@ -80,6 +80,7 @@ Leading `~/` in `bridge.state_file`, `nostr.nsec_file`, `kithmoot.link_file`, an
 - [examples/meshcore-nostr.toml](https://github.com/forgesworn/intermesh/blob/main/examples/meshcore-nostr.toml)
 - [examples/kithmoot-room-bridge.toml](https://github.com/forgesworn/intermesh/blob/main/examples/kithmoot-room-bridge.toml)
 - [examples/wok-private-relay.toml](https://github.com/forgesworn/intermesh/blob/main/examples/wok-private-relay.toml)
+- [examples/multi-contact-aliases.toml](https://github.com/forgesworn/intermesh/blob/main/examples/multi-contact-aliases.toml)
 - [SECURITY.md](https://github.com/forgesworn/intermesh/blob/main/SECURITY.md)
 - [THIRD_PARTY_NOTICES.md](https://github.com/forgesworn/intermesh/blob/main/THIRD_PARTY_NOTICES.md)
 - [protocol-pins.toml](https://github.com/forgesworn/intermesh/blob/main/protocol-pins.toml)

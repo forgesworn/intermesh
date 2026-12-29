@@ -20,9 +20,10 @@ use intermesh_core::wire::meshcore::{
     TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN,
 };
 use intermesh_core::wire::meshtastic::{
-    self, parse_from_radio, pb, to_radio_heartbeat, to_radio_text, to_radio_want_config,
-    DecodedData, Deframer as MtDeframer, FromRadio, MeshPacket, BROADCAST,
-    MAX_FRAME as MT_MAX_FRAME, PORT_POSITION_APP, PORT_TEXT_MESSAGE_APP,
+    self, format_position, format_telemetry, parse_from_radio, parse_position, parse_telemetry, pb,
+    to_radio_heartbeat, to_radio_text, to_radio_want_config, DecodedData, Deframer as MtDeframer,
+    FromRadio, MeshPacket, BROADCAST, MAX_FRAME as MT_MAX_FRAME, PORT_POSITION_APP,
+    PORT_TELEMETRY_APP, PORT_TEXT_MESSAGE_APP,
 };
 use intermesh_core::wire::nostr::{decode_npub, encode_npub, NostrDm};
 use intermesh_core::Error;
@@ -641,7 +642,8 @@ fn pure_translators_enforce_filtering_loop_prevention_and_ids() {
         &mqtt_pkt,
         self_mt,
         &MeshtasticTranslateOptions {
-            ignore_via_mqtt: false
+            ignore_via_mqtt: false,
+            ..MeshtasticTranslateOptions::default()
         }
     )
     .unwrap()
@@ -1114,5 +1116,312 @@ fn router_handles_kithmoot_room_routes_directions_and_dedup() {
     assert_eq!(
         router.route(&blocked, 203_000),
         RouteDecision::Dropped(DropReason::LoopPrevented)
+    );
+}
+
+#[test]
+fn meshtastic_position_and_telemetry_codecs_and_opt_in_translation() {
+    // 1. Position decoding (including negative sfixed32 coords) and precision capping.
+    let mut pos_buf = Vec::new();
+    pb::fixed32(&mut pos_buf, 1, 515_073_509i32 as u32); // 51.5073509
+    pb::fixed32(&mut pos_buf, 2, (-1_277_583i32) as u32); // -0.1277583
+    pb::uint(&mut pos_buf, 3, 45);
+    pb::fixed32(&mut pos_buf, 4, 1_700_000_123);
+    pb::uint(&mut pos_buf, 19, 9);
+
+    let pos = parse_position(&pos_buf).unwrap();
+    assert_eq!(pos.latitude_i, 515_073_509);
+    assert_eq!(pos.longitude_i, -1_277_583);
+    assert_eq!(pos.altitude, Some(45));
+    assert_eq!(pos.sats_in_view, 9);
+
+    assert_eq!(
+        format_position(&pos, 0).as_deref(),
+        Some("[pos] 52,0 alt=45m")
+    );
+    assert_eq!(
+        format_position(&pos, 2).as_deref(),
+        Some("[pos] 51.51,-0.13 alt=45m")
+    );
+    assert_eq!(
+        format_position(&pos, 9).as_deref(),
+        Some("[pos] 51.507351,-0.127758 alt=45m")
+    );
+
+    // -0.0 normalization check.
+    let mut neg_zero_buf = Vec::new();
+    pb::fixed32(&mut neg_zero_buf, 1, (-10_000i32) as u32); // -0.001 -> rounds to 0.00
+    pb::fixed32(&mut neg_zero_buf, 2, (-10_000i32) as u32);
+    let nz = parse_position(&neg_zero_buf).unwrap();
+    assert_eq!(format_position(&nz, 2).as_deref(), Some("[pos] 0.00,0.00"));
+
+    // Unset (0,0) and out-of-range coordinates must yield None.
+    assert_eq!(format_position(&parse_position(&[]).unwrap(), 2), None);
+    let mut bad_pos = Vec::new();
+    pb::fixed32(&mut bad_pos, 1, 950_000_000i32 as u32);
+    pb::fixed32(&mut bad_pos, 2, 0);
+    assert_eq!(format_position(&parse_position(&bad_pos).unwrap(), 2), None);
+
+    // 2. Telemetry decoding: DeviceMetrics (including >100% USB PWR) + EnvironmentMetrics + NaN safety.
+    let mut dm = Vec::new();
+    pb::uint(&mut dm, 1, 87);
+    pb::fixed32(&mut dm, 2, 4.18f32.to_bits());
+    pb::fixed32(&mut dm, 3, 2.5f32.to_bits());
+    pb::fixed32(&mut dm, 4, 0.8f32.to_bits());
+    let mut tel_dev_buf = Vec::new();
+    pb::fixed32(&mut tel_dev_buf, 1, 1_700_000_200);
+    pb::bytes(&mut tel_dev_buf, 2, &dm);
+    let tel_dev = parse_telemetry(&tel_dev_buf).unwrap();
+    assert_eq!(
+        format_telemetry(&tel_dev).as_deref(),
+        Some("[tel] bat=87% 4.18V ch=2.5% air=0.8%")
+    );
+
+    let mut dm_pwr = Vec::new();
+    pb::uint(&mut dm_pwr, 1, 101);
+    pb::fixed32(&mut dm_pwr, 2, f32::NAN.to_bits());
+    let mut tel_pwr_buf = Vec::new();
+    pb::bytes(&mut tel_pwr_buf, 2, &dm_pwr);
+    assert_eq!(
+        format_telemetry(&parse_telemetry(&tel_pwr_buf).unwrap()).as_deref(),
+        Some("[tel] bat=PWR")
+    );
+
+    let mut em = Vec::new();
+    pb::fixed32(&mut em, 1, 21.4f32.to_bits());
+    pb::fixed32(&mut em, 2, 54.0f32.to_bits());
+    pb::fixed32(&mut em, 3, 1013.2f32.to_bits());
+    let mut tel_env_buf = Vec::new();
+    pb::bytes(&mut tel_env_buf, 3, &em);
+    assert_eq!(
+        format_telemetry(&parse_telemetry(&tel_env_buf).unwrap()).as_deref(),
+        Some("[env] 21.4C 54% 1013.2hPa")
+    );
+
+    // 3. Default translate options drop position and telemetry; opt-in enables both.
+    let pos_pkt = MeshPacket {
+        from: 0x2000_0002,
+        to: BROADCAST,
+        channel: 1,
+        decoded: Some(DecodedData {
+            portnum: PORT_POSITION_APP,
+            payload: pos_buf,
+            want_response: false,
+            reply_id: 0,
+        }),
+        id: 0x101,
+        rx_time: 500,
+        hop_limit: 3,
+        want_ack: false,
+        via_mqtt: false,
+    };
+    let tel_pkt = MeshPacket {
+        from: 0x2000_0002,
+        to: 0x1000_0001,
+        channel: 0,
+        decoded: Some(DecodedData {
+            portnum: PORT_TELEMETRY_APP,
+            payload: tel_dev_buf,
+            want_response: false,
+            reply_id: 0,
+        }),
+        id: 0x102,
+        rx_time: 501,
+        hop_limit: 3,
+        want_ack: false,
+        via_mqtt: false,
+    };
+
+    let defaults = MeshtasticTranslateOptions::default();
+    assert!(!defaults.forward_position);
+    assert!(!defaults.forward_telemetry);
+    assert_eq!(defaults.position_precision_decimals, 2);
+    assert_eq!(
+        from_meshtastic_packet(&pos_pkt, 0x1000_0001, &defaults).unwrap(),
+        None
+    );
+    assert_eq!(
+        from_meshtastic_packet(&tel_pkt, 0x1000_0001, &defaults).unwrap(),
+        None
+    );
+
+    let enabled = MeshtasticTranslateOptions {
+        ignore_via_mqtt: true,
+        forward_position: true,
+        position_precision_decimals: 2,
+        forward_telemetry: true,
+    };
+    match from_meshtastic_packet(&pos_pkt, 0x1000_0001, &enabled)
+        .unwrap()
+        .unwrap()
+    {
+        Message::Text(tm) => {
+            assert_eq!(tm.channel, ChannelKey::Index(1));
+            assert_eq!(tm.text, "[pos] 51.51,-0.13 alt=45m");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match from_meshtastic_packet(&tel_pkt, 0x1000_0001, &enabled)
+        .unwrap()
+        .unwrap()
+    {
+        Message::Direct(dm) => {
+            assert_eq!(dm.text, "[tel] bat=87% 4.18V ch=2.5% air=0.8%");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn router_handles_multi_contact_alias_addressing_and_auth() {
+    use intermesh_core::airtime::RateLimiter;
+    use intermesh_core::dedup::DedupCache;
+    use intermesh_core::model::DirectMessage;
+    use intermesh_core::router::{
+        parse_alias_address, Contact, DirectRoute, DropReason, OutboundAction, RouteDecision,
+        Router,
+    };
+
+    assert_eq!(
+        parse_alias_address("@alice hello"),
+        Some(("alice", "hello"))
+    );
+    assert_eq!(
+        parse_alias_address("@Bob_2:   ping\nthere"),
+        Some(("Bob_2", "ping\nthere"))
+    );
+    assert_eq!(parse_alias_address("@alice   "), None);
+    assert_eq!(parse_alias_address("@alice"), None);
+    assert_eq!(parse_alias_address("alice hello"), None);
+
+    let alice_mc = [0x22u8; 6];
+    let bob_nostr = [0x77u8; 32];
+    let op_mt = 0x1000_0010u32;
+    let bob_mt = 0x2000_0020u32;
+
+    let mut router = Router::new(
+        vec![DirectRoute {
+            name: "fallback".into(),
+            meshtastic_node: Some(op_mt),
+            meshcore_pubkey: None,
+            meshcore_prefix: Some([0x99; 6]),
+            nostr_pubkey: None,
+            prefix: "[Fallback] ".into(),
+        }],
+        Vec::new(),
+        3,
+        DedupCache::new(60, 16),
+        RateLimiter::new(5, 20),
+    )
+    .with_contacts(vec![
+        Contact {
+            alias: "operator".into(),
+            meshtastic_node: Some(op_mt),
+            meshcore_pubkey: None,
+            meshcore_prefix: None,
+            nostr_pubkey: None,
+            prefix: "[Op] ".into(),
+        },
+        Contact {
+            alias: "alice".into(),
+            meshtastic_node: None,
+            meshcore_pubkey: None,
+            meshcore_prefix: Some(alice_mc),
+            nostr_pubkey: None,
+            prefix: "[Alice] ".into(),
+        },
+        Contact {
+            alias: "bob".into(),
+            meshtastic_node: Some(bob_mt),
+            meshcore_pubkey: None,
+            meshcore_prefix: None,
+            nostr_pubkey: Some(bob_nostr),
+            prefix: "[Bob] ".into(),
+        },
+    ]);
+
+    // Case-insensitive @ALICE: routing from Meshtastic operator -> MeshCore Alice.
+    let op_to_alice = Message::Direct(DirectMessage {
+        from: CanonicalId::Meshtastic(op_mt),
+        to: CanonicalId::Meshtastic(0x1000_0001),
+        text: "@ALICE: check battery".into(),
+        origin_net: Network::Meshtastic,
+        origin_msg_id: "alias-1".into(),
+        rx_time: 100,
+    });
+    assert_eq!(
+        router.route(&op_to_alice, 100_000),
+        RouteDecision::Deliver(vec![OutboundAction::MeshCoreDm {
+            pubkey_prefix: alice_mc,
+            chunks: vec!["[Op] check battery".into()],
+        }])
+    );
+
+    // @bob reply from Alice sends to Bob's Meshtastic AND Nostr endpoints.
+    let alice_to_bob = Message::Direct(DirectMessage {
+        from: CanonicalId::MeshCorePrefix(alice_mc),
+        to: CanonicalId::MeshCorePrefix([0x11; 6]),
+        text: "@bob on my way".into(),
+        origin_net: Network::MeshCore,
+        origin_msg_id: "alias-2".into(),
+        rx_time: 101,
+    });
+    assert_eq!(
+        router.route(&alice_to_bob, 101_000),
+        RouteDecision::Deliver(vec![
+            OutboundAction::MeshtasticDm {
+                to: bob_mt,
+                chunks: vec!["[Alice] on my way".into()],
+            },
+            OutboundAction::NostrDm {
+                recipient: bob_nostr,
+                content: "[Alice] on my way".into(),
+            },
+        ])
+    );
+
+    // Self-addressing single-endpoint contact drops with LoopPrevented (and leaves other endpoints if multi-endpoint).
+    let self_dm = Message::Direct(DirectMessage {
+        from: CanonicalId::MeshCorePrefix(alice_mc),
+        to: CanonicalId::MeshCorePrefix([0x11; 6]),
+        text: "@alice mirror test".into(),
+        origin_net: Network::MeshCore,
+        origin_msg_id: "alias-self".into(),
+        rx_time: 102,
+    });
+    assert_eq!(
+        router.route(&self_dm, 102_000),
+        RouteDecision::Dropped(DropReason::LoopPrevented)
+    );
+
+    // Unknown @alias falls back to normal DirectRoute when sender matches one.
+    let unknown_alias = Message::Direct(DirectMessage {
+        from: CanonicalId::Meshtastic(op_mt),
+        to: CanonicalId::Meshtastic(0x1000_0001),
+        text: "@nobody hello".into(),
+        origin_net: Network::Meshtastic,
+        origin_msg_id: "alias-fallback".into(),
+        rx_time: 103,
+    });
+    assert_eq!(
+        router.route(&unknown_alias, 103_000),
+        RouteDecision::Deliver(vec![OutboundAction::MeshCoreDm {
+            pubkey_prefix: [0x99; 6],
+            chunks: vec!["[Fallback] @nobody hello".into()],
+        }])
+    );
+
+    // Unauthorised stranger attempting @alice is rejected with NoRoute.
+    let stranger = Message::Direct(DirectMessage {
+        from: CanonicalId::Meshtastic(0xdead_0099),
+        to: CanonicalId::Meshtastic(0x1000_0001),
+        text: "@alice spoof".into(),
+        origin_net: Network::Meshtastic,
+        origin_msg_id: "alias-stranger".into(),
+        rx_time: 104,
+    });
+    assert_eq!(
+        router.route(&stranger, 104_000),
+        RouteDecision::Dropped(DropReason::NoRoute)
     );
 }

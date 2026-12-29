@@ -18,6 +18,7 @@ pub const PORT_TEXT_MESSAGE_APP: u32 = 1;
 pub const PORT_POSITION_APP: u32 = 3;
 pub const PORT_NODEINFO_APP: u32 = 4;
 pub const PORT_ROUTING_APP: u32 = 5;
+pub const PORT_TELEMETRY_APP: u32 = 67;
 pub const PORT_PRIVATE_APP: u32 = 256;
 
 /// Minimal protobuf wire encoder/decoder.
@@ -439,4 +440,193 @@ fn parse_data(buf: &[u8]) -> Result<DecodedData, Error> {
 
 fn utf8_str(bytes: &[u8]) -> Result<&str, Error> {
     std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)
+}
+
+/// Decoded subset of a Meshtastic `Position` (`PORT_POSITION_APP = 3`) payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshtasticPosition {
+    pub latitude_i: i32,
+    pub longitude_i: i32,
+    pub altitude: Option<i32>,
+    pub time: u32,
+    pub sats_in_view: u32,
+}
+
+/// Decoded subset of Meshtastic `DeviceMetrics` (`TELEMETRY_APP` field `2`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceMetrics {
+    pub battery_level: Option<u32>,
+    pub voltage: Option<f32>,
+    pub channel_utilization: Option<f32>,
+    pub air_util_tx: Option<f32>,
+    pub uptime_seconds: Option<u32>,
+}
+
+/// Decoded subset of Meshtastic `EnvironmentMetrics` (`TELEMETRY_APP` field `3`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvironmentMetrics {
+    pub temperature: Option<f32>,
+    pub relative_humidity: Option<f32>,
+    pub barometric_pressure: Option<f32>,
+}
+
+/// Decoded subset of Meshtastic `Telemetry` (`PORT_TELEMETRY_APP = 67`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshtasticTelemetry {
+    pub time: u32,
+    pub device_metrics: Option<DeviceMetrics>,
+    pub environment_metrics: Option<EnvironmentMetrics>,
+}
+
+/// Decodes a clean-room Meshtastic `Position` protobuf payload.
+pub fn parse_position(buf: &[u8]) -> Result<MeshtasticPosition, Error> {
+    let mut pos = MeshtasticPosition {
+        latitude_i: 0,
+        longitude_i: 0,
+        altitude: None,
+        time: 0,
+        sats_in_view: 0,
+    };
+    for (f, v) in pb::fields(buf)? {
+        match (f, v) {
+            (1, pb::Value::Int(n)) => pos.latitude_i = (n as u32) as i32,
+            (2, pb::Value::Int(n)) => pos.longitude_i = (n as u32) as i32,
+            (3, pb::Value::Int(n)) => pos.altitude = Some((n as u32) as i32),
+            (4, pb::Value::Int(n)) => pos.time = n as u32,
+            (19, pb::Value::Int(n)) => pos.sats_in_view = n as u32,
+            _ => {}
+        }
+    }
+    Ok(pos)
+}
+
+/// Formats a `MeshtasticPosition` rounded to `precision_decimals` (`0..=6`), rejecting unset `(0, 0)` fixes.
+#[must_use]
+pub fn format_position(pos: &MeshtasticPosition, precision_decimals: u8) -> Option<String> {
+    if pos.latitude_i == 0 && pos.longitude_i == 0 {
+        return None;
+    }
+    let raw_lat = f64::from(pos.latitude_i) / 1e7;
+    let raw_lon = f64::from(pos.longitude_i) / 1e7;
+    if !(-90.0..=90.0).contains(&raw_lat) || !(-180.0..=180.0).contains(&raw_lon) {
+        return None;
+    }
+    let prec = u32::from(precision_decimals.min(6));
+    let factor = 10f64.powi(prec as i32);
+    let mut lat = (raw_lat * factor).round() / factor;
+    let mut lon = (raw_lon * factor).round() / factor;
+    if lat == 0.0 {
+        lat = 0.0;
+    }
+    if lon == 0.0 {
+        lon = 0.0;
+    }
+    let prec_usize = prec as usize;
+    let mut out = format!("[pos] {lat:.prec_usize$},{lon:.prec_usize$}");
+    if let Some(alt) = pos.altitude.filter(|&a| a != 0) {
+        out.push_str(&format!(" alt={alt}m"));
+    }
+    Some(out)
+}
+
+/// Decodes a clean-room Meshtastic `Telemetry` protobuf payload.
+pub fn parse_telemetry(buf: &[u8]) -> Result<MeshtasticTelemetry, Error> {
+    let mut tel = MeshtasticTelemetry {
+        time: 0,
+        device_metrics: None,
+        environment_metrics: None,
+    };
+    for (f, v) in pb::fields(buf)? {
+        match (f, v) {
+            (1, pb::Value::Int(n)) => tel.time = n as u32,
+            (2, pb::Value::Bytes(dm_bytes)) => {
+                let mut dm = DeviceMetrics {
+                    battery_level: None,
+                    voltage: None,
+                    channel_utilization: None,
+                    air_util_tx: None,
+                    uptime_seconds: None,
+                };
+                for (df, dv) in pb::fields(dm_bytes)? {
+                    if let pb::Value::Int(n) = dv {
+                        match df {
+                            1 => dm.battery_level = Some(n as u32),
+                            2 => dm.voltage = Some(f32::from_bits(n as u32)),
+                            3 => dm.channel_utilization = Some(f32::from_bits(n as u32)),
+                            4 => dm.air_util_tx = Some(f32::from_bits(n as u32)),
+                            5 => dm.uptime_seconds = Some(n as u32),
+                            _ => {}
+                        }
+                    }
+                }
+                tel.device_metrics = Some(dm);
+            }
+            (3, pb::Value::Bytes(em_bytes)) => {
+                let mut em = EnvironmentMetrics {
+                    temperature: None,
+                    relative_humidity: None,
+                    barometric_pressure: None,
+                };
+                for (ef, ev) in pb::fields(em_bytes)? {
+                    if let pb::Value::Int(n) = ev {
+                        match ef {
+                            1 => em.temperature = Some(f32::from_bits(n as u32)),
+                            2 => em.relative_humidity = Some(f32::from_bits(n as u32)),
+                            3 => em.barometric_pressure = Some(f32::from_bits(n as u32)),
+                            _ => {}
+                        }
+                    }
+                }
+                tel.environment_metrics = Some(em);
+            }
+            _ => {}
+        }
+    }
+    Ok(tel)
+}
+
+/// Formats compact device or environment metrics from a `MeshtasticTelemetry` packet.
+#[must_use]
+pub fn format_telemetry(tel: &MeshtasticTelemetry) -> Option<String> {
+    if let Some(dm) = &tel.device_metrics {
+        let mut parts = Vec::new();
+        if let Some(b) = dm.battery_level {
+            if b > 100 {
+                parts.push("bat=PWR".to_string());
+            } else if b > 0 {
+                parts.push(format!("bat={b}%"));
+            }
+        }
+        if let Some(v) = dm.voltage.filter(|v| v.is_finite() && *v > 0.0) {
+            parts.push(format!("{v:.2}V"));
+        }
+        if let Some(c) = dm.channel_utilization.filter(|c| c.is_finite() && *c > 0.0) {
+            parts.push(format!("ch={c:.1}%"));
+        }
+        if let Some(a) = dm.air_util_tx.filter(|a| a.is_finite() && *a > 0.0) {
+            parts.push(format!("air={a:.1}%"));
+        }
+        if !parts.is_empty() {
+            return Some(format!("[tel] {}", parts.join(" ")));
+        }
+    }
+    if let Some(em) = &tel.environment_metrics {
+        let mut parts = Vec::new();
+        if let Some(t) = em.temperature.filter(|t| t.is_finite()) {
+            parts.push(format!("{t:.1}C"));
+        }
+        if let Some(h) = em
+            .relative_humidity
+            .filter(|h| h.is_finite() && (0.0..=100.0).contains(h))
+        {
+            parts.push(format!("{h:.0}%"));
+        }
+        if let Some(p) = em.barometric_pressure.filter(|p| p.is_finite() && *p > 0.0) {
+            parts.push(format!("{p:.1}hPa"));
+        }
+        if !parts.is_empty() {
+            return Some(format!("[env] {}", parts.join(" ")));
+        }
+    }
+    None
 }

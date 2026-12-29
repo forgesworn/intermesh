@@ -4,7 +4,7 @@
 
 Repository: https://github.com/forgesworn/intermesh
 Primary mirror: Forge -> GitHub (`forgesworn/intermesh`)
-Crate version: `0.2.3` | Rust MSRV: `1.94` | Licence: `MIT`
+Crate version: `0.3.0` | Rust MSRV: `1.94` | Licence: `MIT`
 
 ---
 
@@ -20,7 +20,7 @@ Crate version: `0.2.3` | Rust MSRV: `1.94` | Licence: `MIT`
 
 **Do not use `intermesh` when:**
 - Expecting one physical LoRa radio to speak both Meshtastic and MeshCore simultaneously (they use different frequencies, bandwidths, spreading factors, and wire framing; two radios are required on a local MT <-> MC host).
-- Expecting MQTT brokering, telemetry/GPS forwarding, AI extensions, or offline LoRa Nostr event sync (out of scope in `0.2.x`).
+- Expecting MQTT brokering, AI extensions, or offline LoRa Nostr event sync (out of scope in `0.3.x`; Meshtastic position & telemetry forwarding are opt-in and off by default).
 - Running serial connections natively on Windows (`crates/intermesh/src/stream.rs` serial opening requires Unix `termios`; TCP `host = "..."` works cross-platform).
 
 ---
@@ -92,6 +92,9 @@ Must set **exactly one** non-empty `serial` or `host`.
 | `hop_limit` | `u32` | `3` | Attached to outbound `MeshPacket` |
 | `want_ack` | `bool` | `true` | Attached to outbound `MeshPacket` |
 | `ignore_via_mqtt` | `bool` | `true` | Inbound packets with `via_mqtt == true` are dropped |
+| `forward_position` | `bool` | `false` | Opt-in decoding/forwarding of `PORT_POSITION_APP` GPS fixes |
+| `position_precision_decimals` | `u8` | `2` | Coordinate rounding (`0..=6`; default `2` ~ 1.1 km) |
+| `forward_telemetry` | `bool` | `false` | Opt-in decoding/forwarding of `PORT_TELEMETRY_APP` battery/voltage/env metrics |
 | `send_gap_ms` | `u64` | `2500` | Minimum interval between outbound TX writes |
 | `airtime_cap_ms_per_hour` | `u64` | `180000` | `> 0`; EU 868 conservative rolling cap (ms) |
 
@@ -125,6 +128,10 @@ Must set **exactly one** of `nsec_file` or `nsec_env`. `relays` must be non-empt
 | `since_lookback_secs` | `u64` | `300` | Effective subscription `since` subtracts `max(since_lookback_secs, 172_800)` to cover NIP-59 randomized wrap timestamps |
 
 **Common footgun:** If you generated `~/.config/intermesh/bridge.nsec` with `intermesh derive --out ...`, leave `derive_persona` commented out/unset in `[nostr]`. Setting `derive_persona` on an already derived `nsec` derives a grandchild key.
+
+### `[[contacts]]`
+
+Maps an addressable `@alias` (`[A-Za-z0-9_-]{1,32}`) to one or more endpoints (`meshtastic_node`, `meshcore_pubkey`, `nostr_npub`). An authorised sender messaging `@alias <text>` or `@alias: <text>` routes directly to that target without exposing unrelated endpoints.
 
 ### `[[direct_routes]]`
 
@@ -295,7 +302,7 @@ prefix = "[UK] "
 - Inbound translation (`from_meshtastic_packet`):
   - Drops if `opts.ignore_via_mqtt && packet.via_mqtt`.
   - Drops own packets (`packet.from == self_node_num`).
-  - Accepts only `portnum == PORT_TEXT_MESSAGE_APP (1)` with non-empty valid UTF-8.
+  - Accepts `PORT_TEXT_MESSAGE_APP (1)`, plus `PORT_POSITION_APP (3)` when `forward_position = true` (formatted `[pos] lat,lon`, rounded to `position_precision_decimals`) and `PORT_TELEMETRY_APP (67)` when `forward_telemetry = true` (`[tel]` / `[env]`).
   - `to == BROADCAST (0xFFFF_FFFF)` -> `Message::Text` (`ChannelKey::Index(packet.channel)`).
   - `to == self_node_num` -> `Message::Direct` (`origin_msg_id = "{:08x}"(packet.id)`).
   - Outbound `MAX_PAYLOAD = 233` bytes.
@@ -340,7 +347,7 @@ Writes go to `<name>.tmp.<pid>` with Unix mode `0o600`, call `sync_all()`, and a
 ## 7. Public Rust API Surface
 
 ### `intermesh-core`
-- Types: `Network` (incl. `KithMoot`), `CanonicalId`, `ChannelKey`, `DirectMessage`, `TextMessage`, `Message`, `Direction`, `KithMootDirection`, `DirectRoute`, `ChannelRoute`, `KithMootRoute`, `OutboundAction`, `DropReason`, `RouteDecision`, `Router`, `DedupCache`, `DedupEntry`, `DedupSnapshot`, `AirtimeBucket`, `AirtimeLedger`, `RateLimiter`, `Error`, `WINDOW_MS`, `DEFAULT_CAP_MS_PER_HOUR`.
+- Types: `Network` (incl. `KithMoot`), `CanonicalId`, `ChannelKey`, `DirectMessage`, `TextMessage`, `Message`, `Direction`, `KithMootDirection`, `Contact`, `DirectRoute`, `ChannelRoute`, `KithMootRoute`, `OutboundAction`, `DropReason`, `RouteDecision`, `Router`, `parse_alias_address`, `MeshtasticPosition`, `MeshtasticTelemetry`, `DeviceMetrics`, `EnvironmentMetrics`, `parse_position`, `format_position`, `parse_telemetry`, `format_telemetry`, `PORT_TELEMETRY_APP`, `DedupCache`, `DedupEntry`, `DedupSnapshot`, `AirtimeBucket`, `AirtimeLedger`, `RateLimiter`, `Error`, `WINDOW_MS`, `DEFAULT_CAP_MS_PER_HOUR`.
 - Submodules: `model`, `wire::{meshtastic, meshcore, nostr}`, `translate::{meshtastic, meshcore, nostr}`, `chunk`, `dedup`, `airtime`, `router`, `error`.
 
 ### `intermesh-nostr`
@@ -369,9 +376,9 @@ cargo deny check advisories licenses bans sources
 
 ---
 
-## 9. Verification Status (`0.2.2`)
+## 9. Verification Status (`0.3.0`)
 
-- **Automated workspace tests:** `intermesh-core` vector tests (11) + robustness fuzz tests (2), `intermesh-nostr` tests (6), `intermesh` E2E + CLI/KithMoot/NIP-42 tests (13) + unit test (1), and doc-tests (4) pass on Linux and macOS CI (`cargo audit` 0 advisories; `cargo deny check` passing).
+- **Automated workspace tests:** `intermesh-core` vector tests (13) + robustness fuzz tests (2), `intermesh-nostr` tests (7), `intermesh` E2E + CLI/KithMoot/NIP-42 tests (15) + unit test (1), and doc-tests (4) pass on Linux, macOS, and offline Forge CI (`cargo audit` 0 advisories; `cargo deny check` passing).
 - **Physical radio bench verified:**
   - Live **4-radio offline Mode 1 bidirectional** RF bridge: two physical Meshtastic radios (`EU_868 LongFast` `869.525 MHz`) bridged offline to two physical MeshCore `Heltec V4 OLED` (`v1.19.0`) radios (`EU/UK Narrow` `869.618 MHz`) with zero Nostr and zero internet:
     - MeshCore -> Meshtastic: `[bench] mc2mt-ota-v021` delivered over LoRa and received by the peer Meshtastic radio at `SNR +5.0 dB / RSSI -22 dBm`.

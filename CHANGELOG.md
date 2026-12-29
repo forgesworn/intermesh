@@ -2,6 +2,13 @@
 
 All notable changes to `intermesh` are recorded in this file.
 
+## [0.3.0] - 2026-12-29
+
+### Added
+- Multi-contact `@alias` addressing (`[[contacts]]` in config, `Router::with_contacts`, `parse_alias_address`, sender authorisation across contacts/routes, `intermesh check` MeshCore contact warnings, and `examples/multi-contact-aliases.toml`).
+- Opt-in clean-room Meshtastic `Position` (`PORT_POSITION_APP`) and `Telemetry` (`PORT_TELEMETRY_APP` device and environment metrics) decoding and forwarding (`forward_position`, `position_precision_decimals` defaulting to `2` decimal places, and `forward_telemetry`, all disabled by default for OPSEC).
+- Native Debian `.deb` packaging (`scripts/build-deb.sh`) integrated into `release-binaries.yml` for `amd64` and `arm64`, included in `SHA256SUMS.txt` and SLSA build provenance attestations.
+
 ## [0.2.3] - 2026-12-29
 
 ### Added

@@ -46,6 +46,7 @@ pub async fn start(cfg: Config) -> Result<DaemonHandle, String> {
     cfg.validate()?;
     let (direct_routes, channel_routes) = cfg.build_routes()?;
     let kithmoot_routes = cfg.build_kithmoot_routes()?;
+    let contacts = cfg.build_contacts()?;
 
     let store = StateStore::open(cfg.bridge.state_file.clone())?;
     let dedup = store.restore_dedup(
@@ -60,18 +61,21 @@ pub async fn start(cfg: Config) -> Result<DaemonHandle, String> {
         dedup,
         RateLimiter::new(cfg.bridge.per_source_per_min, cfg.bridge.global_per_min),
     )
-    .with_kithmoot_routes(kithmoot_routes);
+    .with_kithmoot_routes(kithmoot_routes)
+    .with_contacts(contacts);
 
-    let route_nostr_pubkeys: Vec<[u8; 32]> = cfg
+    let mut route_nostr_pubkeys: Vec<[u8; 32]> = cfg
         .direct_routes
         .iter()
-        .filter_map(|r| {
-            r.nostr_npub.as_deref().and_then(|s| {
-                let stripped = s.strip_prefix("nostr:").unwrap_or(s);
-                intermesh_core::wire::nostr::decode_npub(stripped).ok()
-            })
+        .filter_map(|r| r.nostr_npub.as_deref())
+        .chain(cfg.contacts.iter().filter_map(|c| c.nostr_npub.as_deref()))
+        .filter_map(|s| {
+            let stripped = s.strip_prefix("nostr:").unwrap_or(s);
+            intermesh_core::wire::nostr::decode_npub(stripped).ok()
         })
         .collect();
+    route_nostr_pubkeys.sort_unstable();
+    route_nostr_pubkeys.dedup();
 
     let (nostr_identity, nostr_npub) = match &cfg.nostr {
         Some(ncfg) => {
