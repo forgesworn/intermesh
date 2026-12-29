@@ -1,0 +1,56 @@
+# Pinned upstream protocol references tracked by intermesh-core.
+#
+# Meshtastic protobufs and firmware are GPL-3.0; intermesh never copies or
+# generates code from them and hand-encodes only the required wire field numbers
+# clean-room.
+
+[meshcore]
+repo = "https://github.com/meshcore-dev/MeshCore"
+tag = "companion-v1.17.1"
+licence = "MIT"
+tag_prefix = "companion-v"
+references = [
+  "docs/companion_protocol.md",
+  "examples/companion_radio/MyMesh.cpp",
+  "src/MeshCore.h",
+  "src/helpers/TxtDataHelpers.h",
+]
+opcodes = [
+  "CMD_APP_START=0x01",
+  "CMD_SEND_TXT_MSG=0x02",
+  "CMD_SEND_CHANNEL_TXT_MSG=0x03",
+  "CMD_GET_CONTACTS=0x04",
+  "CMD_SYNC_NEXT_MESSAGE=0x0A",
+  "CMD_DEVICE_QUERY=0x16",
+  "RESP_OK=0x00",
+  "RESP_ERR=0x01",
+  "RESP_CONTACTS_START=0x02",
+  "RESP_CONTACT=0x03",
+  "RESP_END_OF_CONTACTS=0x04",
+  "RESP_SELF_INFO=0x05",
+  "RESP_SENT=0x06",
+  "RESP_CONTACT_MSG=0x07",
+  "RESP_CHANNEL_MSG=0x08",
+  "RESP_NO_MORE_MESSAGES=0x0A",
+  "RESP_DEVICE_INFO=0x0D",
+  "RESP_CONTACT_MSG_V3=0x10",
+  "RESP_CHANNEL_MSG_V3=0x11",
+  "PUSH_SEND_CONFIRMED=0x82",
+  "PUSH_MSG_WAITING=0x83",
+]
+
+[meshtastic]
+repo = "https://github.com/meshtastic/protobufs"
+tag = "v2.7.10"
+licence = "GPL-3.0 (reference-only; zero files copied or generated)"
+tag_prefix = "v"
+wire_fields = [
+  "ToRadio: 1=packet, 3=want_config_id, 7=heartbeat",
+  "FromRadio: 2=packet, 3=my_info, 4=node_info, 7=config_complete_id, 8=rebooted, 11=queueStatus, 13=metadata",
+  "MeshPacket: 1=from, 2=to, 3=channel, 4=decoded, 6=id, 7=rx_time, 9=hop_limit, 10=want_ack, 14=via_mqtt",
+  "Data: 1=portnum (1=TEXT_MESSAGE_APP, 3=POSITION_APP, 4=NODEINFO_APP, 5=ROUTING_APP, 256=PRIVATE_APP), 2=payload, 3=want_response, 7=reply_id",
+  "MyNodeInfo: 1=my_node_num",
+  "NodeInfo: 1=num, 2=user (1=id, 2=long_name, 3=short_name)",
+  "QueueStatus: 1=res, 2=free, 3=maxlen, 4=mesh_packet_id",
+  "DeviceMetadata: 1=firmware_version",
+]

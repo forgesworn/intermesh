@@ -1,0 +1,772 @@
+use std::str::FromStr;
+
+use intermesh_core::chunk::{chunk_text, format_prefixed};
+use intermesh_core::model::{hex_encode, CanonicalId, ChannelKey, Message, Network};
+use intermesh_core::translate::meshcore::{
+    from_meshcore_channel, from_meshcore_contact, prepare_meshcore_channel, prepare_meshcore_dm,
+};
+use intermesh_core::translate::meshtastic::{
+    from_meshtastic_packet, prepare_meshtastic_dm, MeshtasticTranslateOptions,
+};
+use intermesh_core::translate::nostr::{from_nostr_dm, prepare_nostr_dm};
+use intermesh_core::wire::meshcore::{
+    self, cmd_app_start, cmd_device_query, cmd_get_contacts, cmd_send_channel_txt_msg,
+    cmd_send_txt_msg, cmd_sync_next_message, parse_response, Deframer as McDeframer, Response,
+    CMD_APP_START, CMD_DEVICE_QUERY, CMD_GET_CONTACTS, CMD_SEND_CHANNEL_TXT_MSG, CMD_SEND_TXT_MSG,
+    CMD_SYNC_NEXT_MESSAGE, MAX_FRAME as MC_MAX_FRAME, PUSH_MSG_WAITING, PUSH_SEND_CONFIRMED,
+    RESP_CHANNEL_MSG, RESP_CHANNEL_MSG_V3, RESP_CONTACT, RESP_CONTACTS_START, RESP_CONTACT_MSG,
+    RESP_CONTACT_MSG_V3, RESP_DEVICE_INFO, RESP_END_OF_CONTACTS, RESP_ERR, RESP_NO_MORE_MESSAGES,
+    RESP_OK, RESP_SELF_INFO, RESP_SENT, TXT_TYPE_CLI_DATA, TXT_TYPE_PLAIN, TXT_TYPE_SIGNED_PLAIN,
+};
+use intermesh_core::wire::meshtastic::{
+    self, parse_from_radio, pb, to_radio_heartbeat, to_radio_text, to_radio_want_config,
+    DecodedData, Deframer as MtDeframer, FromRadio, MeshPacket, BROADCAST,
+    MAX_FRAME as MT_MAX_FRAME, PORT_POSITION_APP, PORT_TEXT_MESSAGE_APP,
+};
+use intermesh_core::wire::nostr::{decode_npub, encode_npub, NostrDm};
+use intermesh_core::Error;
+
+#[test]
+fn canonical_id_round_trips_and_rejects_invalid() {
+    let mt = CanonicalId::Meshtastic(0xdead_beef);
+    assert_eq!(mt.to_string(), "mt:!deadbeef");
+    assert_eq!(CanonicalId::from_str("mt:!deadbeef").unwrap(), mt);
+    assert_eq!(mt.network(), Network::Meshtastic);
+    assert_eq!(mt.meshcore_prefix(), None);
+
+    let full_key = [0xab; 32];
+    let mc_full = CanonicalId::MeshCoreFull(full_key);
+    let mc_full_str = format!("mc:{}", "ab".repeat(32));
+    assert_eq!(mc_full.to_string(), mc_full_str);
+    assert_eq!(CanonicalId::from_str(&mc_full_str).unwrap(), mc_full);
+    assert_eq!(mc_full.meshcore_prefix(), Some([0xab; 6]));
+    assert_eq!(mc_full.network(), Network::MeshCore);
+
+    let prefix = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+    let mc_prefix = CanonicalId::MeshCorePrefix(prefix);
+    assert_eq!(mc_prefix.to_string(), "mc:112233445566");
+    assert_eq!(CanonicalId::from_str("mc:112233445566").unwrap(), mc_prefix);
+    assert_eq!(mc_prefix.meshcore_prefix(), Some(prefix));
+
+    let nostr_key = [0x42; 32];
+    let npub = encode_npub(&nostr_key);
+    let nostr_id = CanonicalId::Nostr(nostr_key);
+    assert_eq!(nostr_id.to_string(), format!("nostr:{npub}"));
+    assert_eq!(
+        CanonicalId::from_str(&format!("nostr:{npub}")).unwrap(),
+        nostr_id
+    );
+    assert_eq!(nostr_id.network(), Network::Nostr);
+
+    // Reject uppercase hex, bad lengths, wrong HRPs, and invalid checksums.
+    assert!(CanonicalId::from_str("mt:!DEADBEEF").is_err());
+    assert!(CanonicalId::from_str("mt:!beef").is_err());
+    assert!(CanonicalId::from_str(&format!("mc:{}", "AB".repeat(32))).is_err());
+    assert!(CanonicalId::from_str("mc:112233").is_err());
+    assert!(CanonicalId::from_str("unknown:1234").is_err());
+    assert!(CanonicalId::from_str(&format!("nostr:{}", npub.to_uppercase())).is_err());
+}
+
+#[test]
+fn npub_codec_enforces_nip19_rules() {
+    let key = [0x7f; 32];
+    let npub = encode_npub(&key);
+    assert!(npub.starts_with("npub1"));
+    assert_eq!(decode_npub(&npub).unwrap(), key);
+
+    // Uppercase and mixed-case rejected.
+    assert_eq!(decode_npub(&npub.to_uppercase()), Err(Error::InvalidBech32));
+    let mut mixed = npub.clone();
+    mixed.replace_range(0..1, "N");
+    assert_eq!(decode_npub(&mixed), Err(Error::InvalidBech32));
+
+    // Wrong HRP (nsec / note) rejected.
+    let nsec =
+        bech32::encode::<bech32::Bech32>(bech32::Hrp::parse_unchecked("nsec"), &key).unwrap();
+    assert_eq!(decode_npub(&nsec), Err(Error::InvalidBech32));
+
+    // Bech32m rejected (NIP-19 requires Bech32).
+    let npub_m =
+        bech32::encode::<bech32::Bech32m>(bech32::Hrp::parse_unchecked("npub"), &key).unwrap();
+    assert_eq!(decode_npub(&npub_m), Err(Error::InvalidBech32));
+
+    // Wrong payload length rejected.
+    let short_npub =
+        bech32::encode::<bech32::Bech32>(bech32::Hrp::parse_unchecked("npub"), &[0x11; 16])
+            .unwrap();
+    assert_eq!(decode_npub(&short_npub), Err(Error::InvalidPubkey));
+
+    // Corrupted checksum rejected.
+    let mut corrupted = npub;
+    let last = corrupted.pop().unwrap();
+    corrupted.push(if last == 'q' { 'p' } else { 'q' });
+    assert_eq!(decode_npub(&corrupted), Err(Error::InvalidBech32));
+}
+
+#[test]
+fn chunk_text_handles_boundaries_multibyte_and_two_digit_counts() {
+    assert_eq!(chunk_text("", 50, 5), Err(Error::TextEmpty));
+    assert_eq!(
+        chunk_text("hello", 5, 1).unwrap(),
+        vec!["hello".to_string()]
+    );
+
+    // Multi-chunk with word boundary and strict byte cap.
+    let msg = "alpha bravo charlie delta echo foxtrot golf hotel";
+    let chunks = chunk_text(msg, 24, 10).unwrap();
+    assert!(chunks.len() > 1);
+    for (i, c) in chunks.iter().enumerate() {
+        assert!(c.len() <= 24, "chunk {i} exceeded 24 bytes: {}", c.len());
+        assert!(c.starts_with(&format!("[{}/{}]", i + 1, chunks.len())));
+    }
+
+    // Crossing from 9 to 10 chunks increases prefix width from 6 to 8 bytes.
+    let long = "word ".repeat(12);
+    let ten_plus = chunk_text(&long, 14, 15).unwrap();
+    assert_eq!(ten_plus.len(), 12);
+    for c in &ten_plus {
+        assert!(c.len() <= 14, "chunk too long ({} > 14): {c:?}", c.len());
+    }
+
+    // Multi-byte UTF-8 emojis (4 bytes each) never split mid-codepoint.
+    let emojis = "🦀".repeat(8);
+    let emoji_chunks = chunk_text(&emojis, 15, 10).unwrap();
+    assert!(emoji_chunks.len() >= 3);
+    for c in &emoji_chunks {
+        assert!(c.len() <= 15);
+    }
+
+    // Impossible byte limit for a 4-byte emoji + prefix.
+    assert_eq!(
+        chunk_text("🦀🦀🦀", 8, 5),
+        Err(Error::ChunkMaxTooSmall { max_bytes: 8 })
+    );
+    // Chunk limit exceeded.
+    assert!(matches!(
+        chunk_text("abcdefghij", 8, 2),
+        Err(Error::ChunkLimitExceeded { .. })
+    ));
+    assert_eq!(format_prefixed("[Alice] ", "hi"), "[Alice] hi");
+}
+
+#[test]
+fn meshtastic_wire_golden_vectors_and_deframer() {
+    // Golden vector: ToRadio { want_config_id: 42 } -> field 3 varint = 0x18 0x2a
+    let want_cfg = to_radio_want_config(42);
+    assert_eq!(want_cfg, vec![0x18, 0x2a]);
+    assert_eq!(
+        meshtastic::frame(&want_cfg).unwrap(),
+        vec![0x94, 0xc3, 0x00, 0x02, 0x18, 0x2a]
+    );
+
+    // Golden vector: ToRadio { heartbeat: {} } -> field 7 len 0 = 0x3a 0x00
+    assert_eq!(to_radio_heartbeat(), vec![0x3a, 0x00]);
+
+    // Golden vector: ToRadio { packet: MeshPacket { to: 0x12345678, channel: 2, decoded: Data { portnum: 1, payload: "hi" }, id: 0xabcdef01, hop_limit: 3, want_ack: true } }
+    let tx = to_radio_text(0x1234_5678, 2, "hi", 0xabcd_ef01, 3, true).unwrap();
+    let expected_hex = concat!(
+        "0a", // ToRadio.packet (field 1, wire 2)
+        "18", // length 24
+        "15", "78563412", // MeshPacket.to (field 2, fixed32)
+        "18", "02", // MeshPacket.channel (field 3, varint 2)
+        "22", "06", // MeshPacket.decoded (field 4, len 6)
+        "08", "01", // Data.portnum = 1
+        "12", "02", "6869", // Data.payload = "hi"
+        "35", "01efcdab", // MeshPacket.id (field 6, fixed32)
+        "48", "03", // MeshPacket.hop_limit (field 9, varint 3)
+        "50", "01" // MeshPacket.want_ack (field 10, varint 1)
+    );
+    assert_eq!(hex_encode(&tx), expected_hex);
+
+    // Stream deframer skips noise, handles trailing 0x94 split, and skips bogus length > MAX_FRAME.
+    let f1 = meshtastic::frame(&want_cfg).unwrap();
+    let f2 = meshtastic::frame(&tx).unwrap();
+    let mut stream = Vec::new();
+    stream.extend_from_slice(b"BOOT DEBUG\r\n");
+    stream.extend_from_slice(&[0x94, 0xc3, 0x09, 0x00]); // bogus len 2304 > 512
+    stream.extend_from_slice(&[0x94, 0xc3, 0x00, 0x00]); // bogus len 0
+    stream.extend_from_slice(&f1);
+    stream.extend_from_slice(&f2);
+
+    let mut deframer = MtDeframer::default();
+    let mut collected = Vec::new();
+    // Feed byte-by-byte to exercise trailing 0x94 boundary.
+    for byte in stream {
+        collected.extend(deframer.push(&[byte]));
+    }
+    assert_eq!(collected, vec![want_cfg, tx]);
+    assert!(meshtastic::frame(&[0u8; MT_MAX_FRAME + 1]).is_err());
+}
+
+#[test]
+fn meshtastic_from_radio_parsing_and_malformed_inputs() {
+    // FromRadio::MyNodeInfo { my_node_num: 0x11223344 }
+    let mut my_info = Vec::new();
+    pb::uint(&mut my_info, 1, 0x1122_3344);
+    let mut fr_my = Vec::new();
+    pb::bytes(&mut fr_my, 3, &my_info);
+    assert_eq!(
+        parse_from_radio(&fr_my).unwrap(),
+        FromRadio::MyNodeInfo {
+            my_node_num: 0x1122_3344
+        }
+    );
+
+    // FromRadio::QueueStatus
+    let mut qs = Vec::new();
+    pb::uint(&mut qs, 1, 0);
+    pb::uint(&mut qs, 2, 15);
+    pb::uint(&mut qs, 3, 16);
+    pb::uint(&mut qs, 4, 99);
+    let mut fr_qs = Vec::new();
+    pb::bytes(&mut fr_qs, 11, &qs);
+    assert_eq!(
+        parse_from_radio(&fr_qs).unwrap(),
+        FromRadio::QueueStatus {
+            res: 0,
+            free: 15,
+            maxlen: 16,
+            packet_id: 99
+        }
+    );
+
+    // FromRadio::Metadata
+    let mut md = Vec::new();
+    pb::bytes(&mut md, 1, b"2.7.26.abc");
+    let mut fr_md = Vec::new();
+    pb::bytes(&mut fr_md, 13, &md);
+    assert_eq!(
+        parse_from_radio(&fr_md).unwrap(),
+        FromRadio::Metadata {
+            firmware_version: "2.7.26.abc".into()
+        }
+    );
+
+    // FromRadio::NodeInfo
+    let mut user = Vec::new();
+    pb::bytes(&mut user, 1, b"!11223344");
+    pb::bytes(&mut user, 2, b"Relay Node");
+    pb::bytes(&mut user, 3, b"RLY");
+    let mut ni = Vec::new();
+    pb::uint(&mut ni, 1, 0x1122_3344);
+    pb::bytes(&mut ni, 2, &user);
+    let mut fr_ni = Vec::new();
+    pb::bytes(&mut fr_ni, 4, &ni);
+    assert_eq!(
+        parse_from_radio(&fr_ni).unwrap(),
+        FromRadio::NodeInfo {
+            num: 0x1122_3344,
+            id: "!11223344".into(),
+            long_name: "Relay Node".into(),
+            short_name: "RLY".into(),
+        }
+    );
+
+    // FromRadio::ConfigCompleteId and Rebooted
+    let mut fr_cfg = Vec::new();
+    pb::uint(&mut fr_cfg, 7, 42);
+    assert_eq!(
+        parse_from_radio(&fr_cfg).unwrap(),
+        FromRadio::ConfigCompleteId(42)
+    );
+    let mut fr_reb = Vec::new();
+    pb::uint(&mut fr_reb, 8, 1);
+    assert_eq!(
+        parse_from_radio(&fr_reb).unwrap(),
+        FromRadio::Rebooted(true)
+    );
+
+    // Malformed: empty, truncated varint, varint overflow, group wire type 3.
+    assert!(parse_from_radio(&[]).is_err());
+    assert!(pb::fields(&[0x08, 0x80]).is_err());
+    assert!(
+        pb::fields(&[0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]).is_err()
+    );
+    assert!(pb::fields(&[0x0b]).is_err());
+}
+
+#[test]
+fn meshcore_wire_golden_vectors_and_firmware_layouts() {
+    assert_eq!(cmd_device_query(3), vec![CMD_DEVICE_QUERY, 0x03]);
+    assert_eq!(
+        cmd_app_start("intermesh").unwrap(),
+        vec![
+            CMD_APP_START,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            b'i',
+            b'n',
+            b't',
+            b'e',
+            b'r',
+            b'm',
+            b'e',
+            b's',
+            b'h'
+        ]
+    );
+    assert_eq!(cmd_sync_next_message(), vec![CMD_SYNC_NEXT_MESSAGE]);
+    assert_eq!(cmd_get_contacts(None), vec![CMD_GET_CONTACTS]);
+    assert_eq!(
+        cmd_get_contacts(Some(0x1122_3344)),
+        vec![CMD_GET_CONTACTS, 0x44, 0x33, 0x22, 0x11]
+    );
+
+    // Golden vector: CMD_SEND_TXT_MSG
+    let prefix = [0x96, 0xc8, 0x82, 0x39, 0xb1, 0xec];
+    let dm_cmd = cmd_send_txt_msg(TXT_TYPE_PLAIN, 0, 1_700_000_000, prefix, "hi").unwrap();
+    assert_eq!(
+        dm_cmd,
+        vec![
+            CMD_SEND_TXT_MSG,
+            0x00,
+            0x00,
+            0x00,
+            0xf1,
+            0x53,
+            0x65, // 1_700_000_000 LE (0x6553f100)
+            0x96,
+            0xc8,
+            0x82,
+            0x39,
+            0xb1,
+            0xec,
+            b'h',
+            b'i',
+        ]
+    );
+    let framed = meshcore::frame(&dm_cmd).unwrap();
+    assert_eq!(&framed[..3], &[b'<', 15, 0]);
+
+    // Golden vector: CMD_SEND_CHANNEL_TXT_MSG
+    let ch_cmd = cmd_send_channel_txt_msg(1, 1_700_000_000, "yo").unwrap();
+    assert_eq!(
+        ch_cmd,
+        vec![
+            CMD_SEND_CHANNEL_TXT_MSG,
+            0x00,
+            0x01,
+            0x00,
+            0xf1,
+            0x53,
+            0x65,
+            b'y',
+            b'o',
+        ]
+    );
+
+    // Validation rejections.
+    assert!(matches!(
+        cmd_send_txt_msg(TXT_TYPE_SIGNED_PLAIN, 0, 1, prefix, "x"),
+        Err(Error::UnsupportedTxtType(TXT_TYPE_SIGNED_PLAIN))
+    ));
+    assert_eq!(
+        cmd_send_txt_msg(TXT_TYPE_PLAIN, 0, 1, prefix, ""),
+        Err(Error::TextEmpty)
+    );
+    assert!(meshcore::frame(&[0u8; MC_MAX_FRAME + 1]).is_err());
+
+    // RESP_SENT (10 bytes per MyMesh.cpp)
+    let sent = vec![RESP_SENT, 1, 0x11, 0x22, 0x33, 0x44, 0xe8, 0x03, 0x00, 0x00];
+    assert_eq!(
+        parse_response(&sent).unwrap(),
+        Response::Sent {
+            is_flood: true,
+            expected_ack: 0x4433_2211,
+            est_timeout_ms: 1000,
+        }
+    );
+
+    // PUSH_SEND_CONFIRMED (9 bytes per MyMesh.cpp)
+    let ack = vec![
+        PUSH_SEND_CONFIRMED,
+        0x11,
+        0x22,
+        0x33,
+        0x44,
+        0xfa,
+        0x00,
+        0x00,
+        0x00,
+    ];
+    assert_eq!(
+        parse_response(&ack).unwrap(),
+        Response::SendConfirmed {
+            ack_tag: 0x4433_2211,
+            trip_time_ms: 250,
+        }
+    );
+
+    // RESP_CONTACT (148 bytes per MyMesh.cpp writeContactRespFrame)
+    let mut contact_frame = vec![RESP_CONTACT];
+    contact_frame.extend_from_slice(&[0x55; 32]); // pubkey
+    contact_frame.push(1); // type
+    contact_frame.push(2); // flags
+    contact_frame.push(0xff); // out_path_len
+    contact_frame.extend_from_slice(&[0u8; 64]); // out_path
+    let mut name = [0u8; 32];
+    name[..5].copy_from_slice(b"Alice");
+    contact_frame.extend_from_slice(&name);
+    contact_frame.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+    contact_frame.extend_from_slice(&51_500_000i32.to_le_bytes());
+    contact_frame.extend_from_slice(&(-120_000i32).to_le_bytes());
+    contact_frame.extend_from_slice(&1_700_000_100u32.to_le_bytes());
+    assert_eq!(contact_frame.len(), 148);
+    match parse_response(&contact_frame).unwrap() {
+        Response::Contact(c) => {
+            assert_eq!(c.pubkey, [0x55; 32]);
+            assert_eq!(c.name, "Alice");
+            assert_eq!(c.gps_lat, 51_500_000);
+            assert_eq!(c.gps_lon, -120_000);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // RESP_SELF_INFO
+    let mut self_info = vec![RESP_SELF_INFO, 1, 20, 22];
+    self_info.extend_from_slice(&[0x77; 32]);
+    self_info.extend_from_slice(&0i32.to_le_bytes());
+    self_info.extend_from_slice(&0i32.to_le_bytes());
+    self_info.extend_from_slice(&[0, 0, 0x15, 0]);
+    self_info.extend_from_slice(&869_618u32.to_le_bytes());
+    self_info.extend_from_slice(&62_500u32.to_le_bytes());
+    self_info.push(8);
+    self_info.push(5);
+    self_info.extend_from_slice(b"BridgeNode");
+    match parse_response(&self_info).unwrap() {
+        Response::SelfInfo(info) => {
+            assert_eq!(info.pubkey, [0x77; 32]);
+            assert_eq!(info.freq_khz, 869_618);
+            assert_eq!(info.name, "BridgeNode");
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // RESP_DEVICE_INFO (v10 layout)
+    let mut dev = vec![RESP_DEVICE_INFO, 13, 175, 40];
+    dev.extend_from_slice(&0u32.to_le_bytes());
+    dev.extend_from_slice(b"06-Jun-2026\0");
+    let mut model = [0u8; 40];
+    model[..9].copy_from_slice(b"Heltec V3");
+    dev.extend_from_slice(&model);
+    let mut ver = [0u8; 20];
+    ver[..7].copy_from_slice(b"v1.17.1");
+    dev.extend_from_slice(&ver);
+    dev.push(0); // client_repeat
+    dev.push(1); // path_hash_mode
+    match parse_response(&dev).unwrap() {
+        Response::DeviceInfo(di) => {
+            assert_eq!(di.fw_ver, 13);
+            assert_eq!(di.max_contacts, Some(350));
+            assert_eq!(di.max_channels, Some(40));
+            assert_eq!(di.model.as_deref(), Some("Heltec V3"));
+            assert_eq!(di.version.as_deref(), Some("v1.17.1"));
+            assert_eq!(di.client_repeat, Some(false));
+            assert_eq!(di.path_hash_mode, Some(1));
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // RESP_CONTACT_MSG_V3 with signed plain (4-byte signature prefix)
+    let mut cmsg_v3 = vec![RESP_CONTACT_MSG_V3, (-20i8) as u8, 0, 0];
+    cmsg_v3.extend_from_slice(&prefix);
+    cmsg_v3.push(0xff);
+    cmsg_v3.push(TXT_TYPE_SIGNED_PLAIN);
+    cmsg_v3.extend_from_slice(&1_700_000_050u32.to_le_bytes());
+    cmsg_v3.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+    cmsg_v3.extend_from_slice(b"signed hello");
+
+    // RESP_CHANNEL_MSG
+    let mut ch_msg = vec![RESP_CHANNEL_MSG, 2, 1, TXT_TYPE_PLAIN];
+    ch_msg.extend_from_slice(&1_700_000_060u32.to_le_bytes());
+    ch_msg.extend_from_slice(b"channel hi");
+
+    // Exercise MeshCore Deframer across fragmented input + noise + simple codes.
+    let mut wire_stream = Vec::new();
+    wire_stream.extend_from_slice(b"noise");
+    for payload in [
+        vec![PUSH_MSG_WAITING],
+        cmsg_v3,
+        ch_msg,
+        vec![RESP_NO_MORE_MESSAGES],
+        vec![RESP_OK],
+        vec![RESP_ERR, 0x03],
+        vec![RESP_CONTACTS_START, 2, 0, 0, 0],
+        vec![RESP_END_OF_CONTACTS, 10, 0, 0, 0],
+    ] {
+        wire_stream.push(b'>');
+        wire_stream.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        wire_stream.extend_from_slice(&payload);
+    }
+
+    let mut mc_deframer = McDeframer::default();
+    let mut frames = Vec::new();
+    for chunk in wire_stream.chunks(3) {
+        frames.extend(mc_deframer.push(chunk));
+    }
+    assert_eq!(frames.len(), 8);
+    assert_eq!(parse_response(&frames[0]).unwrap(), Response::MsgWaiting);
+    match parse_response(&frames[1]).unwrap() {
+        Response::ContactMsg(m) => {
+            assert_eq!(m.snr_quarter_db, Some(-20));
+            assert_eq!(m.signature_prefix, Some([0xaa, 0xbb, 0xcc, 0xdd]));
+            assert_eq!(m.text, "signed hello");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match parse_response(&frames[2]).unwrap() {
+        Response::ChannelMsg(m) => {
+            assert_eq!(m.snr_quarter_db, None);
+            assert_eq!(m.channel_idx, 2);
+            assert_eq!(m.text, "channel hi");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert_eq!(
+        parse_response(&frames[3]).unwrap(),
+        Response::NoMoreMessages
+    );
+    assert_eq!(parse_response(&frames[4]).unwrap(), Response::Ok(None));
+    assert_eq!(parse_response(&frames[5]).unwrap(), Response::Err(Some(3)));
+
+    // Invalid UTF-8 in contact msg rejected.
+    let mut bad_utf8 = vec![RESP_CONTACT_MSG];
+    bad_utf8.extend_from_slice(&prefix);
+    bad_utf8.extend_from_slice(&[0xff, TXT_TYPE_PLAIN, 1, 0, 0, 0, 0xff, 0xfe]);
+    assert_eq!(parse_response(&bad_utf8), Err(Error::InvalidUtf8));
+
+    // V3 channel message
+    let mut ch_v3 = vec![RESP_CHANNEL_MSG_V3, 12, 0, 0, 1, 0xff, TXT_TYPE_PLAIN];
+    ch_v3.extend_from_slice(&1_700_000_070u32.to_le_bytes());
+    ch_v3.extend_from_slice(b"v3 chan");
+    match parse_response(&ch_v3).unwrap() {
+        Response::ChannelMsg(m) => {
+            assert_eq!(m.snr_quarter_db, Some(12));
+            assert_eq!(m.text, "v3 chan");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn pure_translators_enforce_filtering_loop_prevention_and_ids() {
+    let self_mt = 0x1111_1111u32;
+    let peer_mt = 0x2222_2222u32;
+    let opts = MeshtasticTranslateOptions::default();
+
+    // Direct DM to self -> Canonical DirectMessage.
+    let dm_pkt = MeshPacket {
+        from: peer_mt,
+        to: self_mt,
+        channel: 0,
+        decoded: Some(DecodedData {
+            portnum: PORT_TEXT_MESSAGE_APP,
+            payload: b"hello bridge".to_vec(),
+            want_response: false,
+            reply_id: 0,
+        }),
+        id: 0x0a0b_0c0d,
+        rx_time: 1_700_000_001,
+        hop_limit: 3,
+        want_ack: true,
+        via_mqtt: false,
+    };
+    let msg = from_meshtastic_packet(&dm_pkt, self_mt, &opts)
+        .unwrap()
+        .unwrap();
+    match &msg {
+        Message::Direct(d) => {
+            assert_eq!(d.from, CanonicalId::Meshtastic(peer_mt));
+            assert_eq!(d.to, CanonicalId::Meshtastic(self_mt));
+            assert_eq!(d.text, "hello bridge");
+            assert_eq!(d.origin_msg_id, "0a0b0c0d");
+        }
+        other => panic!("expected Direct, got {other:?}"),
+    }
+    assert_eq!(msg.dedup_key(), (Network::Meshtastic, "0a0b0c0d"));
+
+    // Broadcast channel text -> TextMessage.
+    let mut bcast_pkt = dm_pkt.clone();
+    bcast_pkt.to = BROADCAST;
+    bcast_pkt.channel = 2;
+    match from_meshtastic_packet(&bcast_pkt, self_mt, &opts)
+        .unwrap()
+        .unwrap()
+    {
+        Message::Text(t) => {
+            assert_eq!(t.channel, ChannelKey::Index(2));
+            assert_eq!(t.from, Some(CanonicalId::Meshtastic(peer_mt)));
+        }
+        other => panic!("expected Text, got {other:?}"),
+    }
+
+    // Filtered packets: via_mqtt, self-echo, wrong recipient, non-text port, encrypted (None).
+    let mut mqtt_pkt = dm_pkt.clone();
+    mqtt_pkt.via_mqtt = true;
+    assert_eq!(
+        from_meshtastic_packet(&mqtt_pkt, self_mt, &opts).unwrap(),
+        None
+    );
+    assert!(from_meshtastic_packet(
+        &mqtt_pkt,
+        self_mt,
+        &MeshtasticTranslateOptions {
+            ignore_via_mqtt: false
+        }
+    )
+    .unwrap()
+    .is_some());
+
+    let mut echo_pkt = dm_pkt.clone();
+    echo_pkt.from = self_mt;
+    assert_eq!(
+        from_meshtastic_packet(&echo_pkt, self_mt, &opts).unwrap(),
+        None
+    );
+
+    let mut other_dm = dm_pkt.clone();
+    other_dm.to = 0x3333_3333;
+    assert_eq!(
+        from_meshtastic_packet(&other_dm, self_mt, &opts).unwrap(),
+        None
+    );
+
+    let mut pos_pkt = dm_pkt.clone();
+    pos_pkt.decoded.as_mut().unwrap().portnum = PORT_POSITION_APP;
+    assert_eq!(
+        from_meshtastic_packet(&pos_pkt, self_mt, &opts).unwrap(),
+        None
+    );
+
+    let mut encrypted_pkt = dm_pkt;
+    encrypted_pkt.decoded = None;
+    assert_eq!(
+        from_meshtastic_packet(&encrypted_pkt, self_mt, &opts).unwrap(),
+        None
+    );
+
+    // Invalid UTF-8 in TEXT_MESSAGE_APP errors cleanly.
+    let bad_utf8_pkt = MeshPacket {
+        from: peer_mt,
+        to: self_mt,
+        channel: 0,
+        decoded: Some(DecodedData {
+            portnum: PORT_TEXT_MESSAGE_APP,
+            payload: vec![0xff, 0xfe],
+            want_response: false,
+            reply_id: 0,
+        }),
+        id: 1,
+        rx_time: 1,
+        hop_limit: 3,
+        want_ack: false,
+        via_mqtt: false,
+    };
+    assert_eq!(
+        from_meshtastic_packet(&bad_utf8_pkt, self_mt, &opts),
+        Err(Error::InvalidUtf8)
+    );
+
+    // MeshCore translations
+    let self_mc = [0x11; 32];
+    let peer_mc = [0x22; 32];
+    let mut peer_prefix = [0u8; 6];
+    peer_prefix.copy_from_slice(&peer_mc[..6]);
+
+    let mc_dm = meshcore::ContactMessage {
+        snr_quarter_db: Some(-8),
+        pubkey_prefix: peer_prefix,
+        path_len: 0xff,
+        txt_type: TXT_TYPE_PLAIN,
+        timestamp: 1_700_000_005,
+        signature_prefix: None,
+        text: "tea time".into(),
+    };
+    let translated_mc = from_meshcore_contact(&mc_dm, self_mc, Some(peer_mc))
+        .unwrap()
+        .unwrap();
+    let translated_mc_prefix = from_meshcore_contact(&mc_dm, self_mc, None)
+        .unwrap()
+        .unwrap();
+    match (&translated_mc, &translated_mc_prefix) {
+        (Message::Direct(a), Message::Direct(b)) => {
+            assert_eq!(a.from, CanonicalId::MeshCoreFull(peer_mc));
+            assert_eq!(b.from, CanonicalId::MeshCorePrefix(peer_prefix));
+            assert_eq!(a.origin_msg_id, b.origin_msg_id);
+            assert_eq!(a.origin_msg_id.len(), 64);
+        }
+        _ => panic!("expected Direct messages"),
+    }
+
+    // Drop CLI_DATA and self-echo.
+    let mut mc_cli = mc_dm.clone();
+    mc_cli.txt_type = TXT_TYPE_CLI_DATA;
+    assert_eq!(
+        from_meshcore_contact(&mc_cli, self_mc, Some(peer_mc)).unwrap(),
+        None
+    );
+    assert_eq!(
+        from_meshcore_contact(&mc_dm, peer_mc, Some(peer_mc)).unwrap(),
+        None
+    );
+
+    // MeshCore channel message has from: None.
+    let mc_ch = meshcore::ChannelMessage {
+        snr_quarter_db: None,
+        channel_idx: 1,
+        path_len: 0xff,
+        txt_type: TXT_TYPE_PLAIN,
+        timestamp: 1_700_000_009,
+        text: "group hello".into(),
+    };
+    match from_meshcore_channel(&mc_ch).unwrap().unwrap() {
+        Message::Text(t) => {
+            assert_eq!(t.from, None);
+            assert_eq!(t.channel, ChannelKey::Index(1));
+            assert_eq!(t.origin_net, Network::MeshCore);
+        }
+        other => panic!("expected Text, got {other:?}"),
+    }
+
+    // Nostr translation
+    let alice = [0x33; 32];
+    let bob = [0x44; 32];
+    let nostr_in = NostrDm {
+        event_id: [0x99; 32],
+        pubkey: alice,
+        recipient: bob,
+        created_at: 1_700_000_010,
+        content: "hi from nostr".into(),
+    };
+    match from_nostr_dm(&nostr_in, bob).unwrap().unwrap() {
+        Message::Direct(d) => {
+            assert_eq!(d.from, CanonicalId::Nostr(alice));
+            assert_eq!(d.to, CanonicalId::Nostr(bob));
+            assert_eq!(d.origin_msg_id, "99".repeat(32));
+        }
+        other => panic!("expected Direct, got {other:?}"),
+    }
+    assert_eq!(from_nostr_dm(&nostr_in, alice).unwrap(), None);
+
+    // Outbound prepare helpers
+    assert_eq!(
+        prepare_meshtastic_dm("[Alice] ", "ping", 4).unwrap(),
+        vec!["[Alice] ping".to_string()]
+    );
+    assert_eq!(
+        prepare_meshcore_dm("[Bob] ", "pong", 4).unwrap(),
+        vec!["[Bob] pong".to_string()]
+    );
+    let ch_chunks = prepare_meshcore_channel("[Bob] ", &"a".repeat(200), 4).unwrap();
+    assert!(ch_chunks.len() >= 2);
+    for c in &ch_chunks {
+        assert!(c.len() <= meshcore::RECOMMENDED_CHANNEL_TEXT_BYTES);
+    }
+    let outbound_nostr = prepare_nostr_dm(bob, alice, 1_700_000_020, "[MT] ", "ok").unwrap();
+    assert_eq!(outbound_nostr.content, "[MT] ok");
+}

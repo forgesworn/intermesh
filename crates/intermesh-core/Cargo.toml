@@ -1,0 +1,13 @@
+[package]
+name = "intermesh-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Hardware-free canonical model, clean-room wire codecs, and pure translators for Meshtastic, MeshCore, and Nostr"
+
+[dependencies]
+bech32 = "0.12"
+sha2 = { version = "0.10", default-features = false }
