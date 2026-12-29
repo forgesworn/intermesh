@@ -1,6 +1,6 @@
 //! MeshCore companion protocol stream framing and wire codecs.
 //!
-//! Layouts match `examples/companion_radio/MyMesh.cpp` (MeshCore v1.17.1, MIT),
+//! Layouts match `examples/companion_radio/MyMesh.cpp` (MeshCore `companion-v1.19.0`, MIT),
 //! notably `CMD_SEND_CHANNEL_TXT_MSG` returning `RESP_OK` (`0x00`) and
 //! `PUSH_SEND_CONFIRMED` (`0x82`) carrying 9 bytes total (`tag: u32, trip_ms: u32`).
 

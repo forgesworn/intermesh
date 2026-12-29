@@ -290,6 +290,14 @@ struct FakeMeshCore {
 
 impl FakeMeshCore {
     async fn start(self_pubkey: [u8; 32], contacts: Vec<([u8; 32], String)>) -> Self {
+        Self::start_with_max_channels(self_pubkey, contacts, 40).await
+    }
+
+    async fn start_with_max_channels(
+        self_pubkey: [u8; 32],
+        contacts: Vec<([u8; 32], String)>,
+        max_channels: u8,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mc");
         let addr = listener.local_addr().unwrap().to_string();
         let received_dms = Arc::new(Mutex::new(Vec::new()));
@@ -342,14 +350,14 @@ impl FakeMeshCore {
                                     let Some(&op) = cmd.first() else { continue };
                                     match op {
                                         CMD_DEVICE_QUERY => {
-                                            let mut dev = vec![RESP_DEVICE_INFO, 13, 175, 40];
+                                            let mut dev = vec![RESP_DEVICE_INFO, 13, 175, max_channels];
                                             dev.extend_from_slice(&0u32.to_le_bytes());
                                             dev.extend_from_slice(b"06-Jun-2026\0");
                                             let mut model = [0u8; 40];
                                             model[..9].copy_from_slice(b"Heltec V3");
                                             dev.extend_from_slice(&model);
                                             let mut ver = [0u8; 20];
-                                            ver[..7].copy_from_slice(b"v1.17.1");
+                                            ver[..7].copy_from_slice(b"v1.19.0");
                                             dev.extend_from_slice(&ver);
                                             dev.push(0);
                                             dev.push(1);
@@ -1308,4 +1316,89 @@ meshcore_pubkey = {:?}
     assert!(mc.received_dms.lock().await[0].1.contains(&"a".repeat(80)));
 
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_check_validates_meshcore_max_channels() {
+    let bin = env!("CARGO_BIN_EXE_intermesh");
+    let tmp = TempDir::new("max-channels");
+
+    let mt = FakeMeshtastic::start(0x1000_0001).await;
+    let mc40 = FakeMeshCore::start_with_max_channels([0x11u8; 32], Vec::new(), 40).await;
+    let mc1 = FakeMeshCore::start_with_max_channels([0x12u8; 32], Vec::new(), 1).await;
+
+    let ok_cfg = tmp.path().join("ok-ch12.toml");
+    fs::write(
+        &ok_cfg,
+        format!(
+            r#"
+[meshtastic]
+host = {:?}
+
+[meshcore]
+host = {:?}
+
+[[channel_routes]]
+name = "ops"
+meshtastic_channel = 1
+meshcore_channel = 12
+"#,
+            mt.addr, mc40.addr
+        ),
+    )
+    .unwrap();
+
+    let ok_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["check", "--config"])
+            .arg(&ok_cfg)
+            .output()
+            .expect("run check ok")
+    })
+    .await
+    .unwrap();
+    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(ok_out.status.success(), "stdout: {ok_stdout}");
+    assert!(
+        ok_stdout.contains("[PASS] meshcore:"),
+        "stdout: {ok_stdout}"
+    );
+    assert!(ok_stdout.contains("max_channels=40"), "stdout: {ok_stdout}");
+
+    let bad_cfg = tmp.path().join("bad-ch1-on-1slot.toml");
+    fs::write(
+        &bad_cfg,
+        format!(
+            r#"
+[meshtastic]
+host = {:?}
+
+[meshcore]
+host = {:?}
+
+[[channel_routes]]
+name = "ops"
+meshtastic_channel = 1
+meshcore_channel = 1
+"#,
+            mt.addr, mc1.addr
+        ),
+    )
+    .unwrap();
+
+    let bad_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args(["check", "--config"])
+            .arg(&bad_cfg)
+            .output()
+            .expect("run check bad")
+    })
+    .await
+    .unwrap();
+    let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
+    assert!(!bad_out.status.success(), "stdout: {bad_stdout}");
+    assert!(
+        bad_stdout.contains("max_channels=1"),
+        "stdout: {bad_stdout}"
+    );
 }

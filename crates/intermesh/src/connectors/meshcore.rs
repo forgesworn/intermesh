@@ -45,6 +45,7 @@ pub struct MeshcoreProbe {
     pub pubkey: [u8; 32],
     pub fw_ver: Option<u8>,
     pub version: Option<String>,
+    pub max_channels: Option<u8>,
     pub contacts: usize,
 }
 
@@ -79,9 +80,9 @@ pub async fn probe(cfg: &MeshcoreConfig) -> Result<MeshcoreProbe, String> {
         |r| matches!(r, Response::DeviceInfo(_)),
     )
     .await?;
-    let (fw_ver, version) = match dev {
-        Response::DeviceInfo(d) => (Some(d.fw_ver), d.version),
-        _ => (None, None),
+    let (fw_ver, version, max_channels) = match dev {
+        Response::DeviceInfo(d) => (Some(d.fw_ver), d.version, d.max_channels),
+        _ => (None, None, None),
     };
 
     // 2. App start -> SelfInfo
@@ -137,6 +138,7 @@ pub async fn probe(cfg: &MeshcoreConfig) -> Result<MeshcoreProbe, String> {
         pubkey: self_info.pubkey,
         fw_ver,
         version,
+        max_channels,
         contacts,
     })
 }
@@ -468,9 +470,10 @@ async fn run_session(
                                     "info",
                                     "meshcore_device",
                                     &format!(
-                                        "fw_ver={} version={}",
+                                        "fw_ver={} version={} max_channels={:?}",
                                         info.fw_ver,
-                                        info.version.as_deref().unwrap_or("unknown")
+                                        info.version.as_deref().unwrap_or("unknown"),
+                                        info.max_channels
                                     ),
                                 );
                                 let Ok(app_cmd) = cmd_app_start(&cfg.app_name) else { return };

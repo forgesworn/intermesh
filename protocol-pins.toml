@@ -6,7 +6,7 @@
 
 [meshcore]
 repo = "https://github.com/meshcore-dev/MeshCore"
-tag = "companion-v1.17.1"
+tag = "companion-v1.19.0"
 licence = "MIT"
 tag_prefix = "companion-v"
 references = [
@@ -41,7 +41,7 @@ opcodes = [
 
 [meshtastic]
 repo = "https://github.com/meshtastic/protobufs"
-tag = "v2.7.10"
+tag = "v2.8.4"
 licence = "GPL-3.0 (reference-only; zero files copied or generated)"
 tag_prefix = "v"
 wire_fields = [

@@ -352,12 +352,9 @@ impl Config {
                     c.name
                 ));
             }
-            if c.meshcore_channel > 7 {
-                return Err(format!(
-                    "channel route '{}' meshcore_channel {} exceeds 7",
-                    c.name, c.meshcore_channel
-                ));
-            }
+            // Valid MeshCore channel indices are `0 .. max_channels - 1`, where
+            // `max_channels` depends on firmware `MAX_GROUP_CHANNELS` (1, 8, or 40)
+            // and is checked against `RESP_DEVICE_INFO` during `intermesh check`.
             let prefix = c.prefix.clone().unwrap_or_else(|| format!("[{}] ", c.name));
             channels.push(ChannelRoute {
                 name: c.name.clone(),

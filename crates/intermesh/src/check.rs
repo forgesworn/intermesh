@@ -90,43 +90,39 @@ pub async fn run_check(config_path: &Path) -> CheckReport {
     }
 
     if let Some(mc) = &cfg.meshcore {
-        if let Some(serial) = &mc.serial {
+        let probe_res = if let Some(serial) = &mc.serial {
             if !Path::new(serial).exists() {
-                ok = false;
-                lines.push(format!(
-                    "[FAIL] meshcore: serial device '{serial}' not found ({})",
+                Err(format!(
+                    "serial device '{serial}' not found ({})",
                     serial_hint()
-                ));
+                ))
             } else {
-                match meshcore::probe(mc).await {
-                    Ok(info) => lines.push(format!(
-                        "[PASS] meshcore: name='{}' pubkey={} fw={:?} ver={} contacts={}",
-                        info.name,
-                        hex_encode(&info.pubkey[..6]),
-                        info.fw_ver,
-                        info.version.as_deref().unwrap_or("unknown"),
-                        info.contacts
-                    )),
-                    Err(err) => {
-                        ok = false;
-                        lines.push(format!("[FAIL] meshcore: {err} ({})", serial_hint()));
+                meshcore::probe(mc)
+                    .await
+                    .map_err(|err| format!("{err} ({})", serial_hint()))
+            }
+        } else {
+            meshcore::probe(mc).await
+        };
+
+        match probe_res {
+            Ok(info) => {
+                lines.push(format_meshcore_probe(&info));
+                if let Some(max_ch) = info.max_channels {
+                    for route in &cfg.channel_routes {
+                        if route.meshcore_channel >= max_ch {
+                            ok = false;
+                            lines.push(format!(
+                                "[FAIL] meshcore: channel route '{}' uses meshcore_channel {} but radio reports max_channels={max_ch}",
+                                route.name, route.meshcore_channel
+                            ));
+                        }
                     }
                 }
             }
-        } else {
-            match meshcore::probe(mc).await {
-                Ok(info) => lines.push(format!(
-                    "[PASS] meshcore: name='{}' prefix={} fw={:?} ver={} contacts={}",
-                    info.name,
-                    hex_encode(&info.pubkey[..6]),
-                    info.fw_ver,
-                    info.version.as_deref().unwrap_or("unknown"),
-                    info.contacts
-                )),
-                Err(err) => {
-                    ok = false;
-                    lines.push(format!("[FAIL] meshcore: {err}"));
-                }
+            Err(err) => {
+                ok = false;
+                lines.push(format!("[FAIL] meshcore: {err}"));
             }
         }
     }
@@ -147,6 +143,20 @@ pub async fn run_check(config_path: &Path) -> CheckReport {
     }
 
     CheckReport { ok, lines }
+}
+
+fn format_meshcore_probe(info: &meshcore::MeshcoreProbe) -> String {
+    let max_ch = info
+        .max_channels
+        .map_or_else(|| "unknown".into(), |v| v.to_string());
+    format!(
+        "[PASS] meshcore: name='{}' prefix={} fw={:?} ver={} max_channels={max_ch} contacts={}",
+        info.name,
+        hex_encode(&info.pubkey[..6]),
+        info.fw_ver,
+        info.version.as_deref().unwrap_or("unknown"),
+        info.contacts
+    )
 }
 
 fn serial_hint() -> &'static str {

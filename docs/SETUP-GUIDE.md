@@ -16,7 +16,7 @@ The compiled binary is written to `target/release/intermesh`.
 
 1. Flash or configure a dedicated Meshtastic radio (serial or TCP API) and a dedicated MeshCore companion radio (USB serial or Wi-Fi TCP).
 2. Copy `examples/local-mt-mc.toml` to `/etc/intermesh/config.toml` (Linux) or `~/.config/intermesh/config.toml` (macOS).
-3. Update the `serial` (or `host`) fields, your handheld's Meshtastic node ID (`!xxxxxxxx`), your MeshCore contact key/prefix, and any private channel indices (`0` to `7` on MeshCore).
+3. Update the `serial` (or `host`) fields, your handheld's Meshtastic node ID (`!xxxxxxxx`), your MeshCore contact key/prefix, and any private channel indices (`0` to `max_channels - 1` on MeshCore, verified by `intermesh check`).
 4. Run the built-in preflight check before starting the daemon:
 
 ```sh
