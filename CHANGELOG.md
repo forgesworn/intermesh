@@ -2,6 +2,18 @@
 
 All notable changes to `intermesh` are recorded in this file.
 
+## [0.2.1] - 2026-12-29
+
+### Security
+- Eliminated `RUSTSEC-2026-0387` (`crypto-bigint 0.5.5` timing variability) by upgrading `k256` to `0.14.0` (`elliptic-curve 0.14`, `crypto-bigint 0.7.12`), `sha2` to `0.11`, `hmac`/`hkdf` to `0.13`, and replacing `rand_core 0.6` with `getrandom 0.4`.
+- Rejected oversized NIP-44 base64 payloads (`> 87,472` bytes) prior to decoding and switched NIP-44 tag verification to `Mac::verify_slice`.
+- Bounded outbound Nostr WebSocket client frame and message sizes (`256 KiB`) via `connect_async_with_config`.
+- Added `deny.toml` and automated `cargo audit` + `cargo deny check advisories licenses bans sources` CI enforcement, and refreshed `THIRD_PARTY_NOTICES.md`.
+
+### Documentation
+- Expanded `README.md` with explicit feature summary, competitor comparison table, 5-step quick start, copyright/ForgeSworn attribution, and support/donation links.
+- Added `crates.io` trusted-publishing workflow (`.github/workflows/release-crates.yml`) and workspace metadata inheritance.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

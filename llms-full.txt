@@ -1,4 +1,4 @@
-# intermesh — Full AI & Operator Reference
+# intermesh - Full AI & Operator Reference
 
 > Clean-room MIT-licensed Rust host-side daemon bridging Meshtastic, MeshCore, and Nostr (`intermesh-core`, `intermesh-nostr`, `intermesh`). Zero MQTT brokers, zero default relays/servers, zero GPL-3.0 dependencies.
 
@@ -358,18 +358,20 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 cargo test --doc --locked
+cargo audit
+cargo deny check advisories licenses bans sources
 ./scripts/check-licences.sh
 ./scripts/check-protocol-pins.sh --strict
 ```
 
 - `protocol-pins.toml` pins `meshcore` (`companion-v1.19.0`, MIT) and `meshtastic` (`v2.8.4`, GPL-3.0 reference-only).
-- CI runs on `ubuntu-24.04` and `macos-latest` for every push/PR to `main`, plus `.github/workflows/release-binaries.yml` (`workflow_dispatch`) for 4-platform tarballs, `SHA256SUMS.txt`, and build provenance attestations.
+- CI runs on `ubuntu-24.04` and `macos-latest` for every push/PR to `main` (including `cargo audit` and `cargo deny` via `deny.toml`), plus `.github/workflows/release-binaries.yml` (`workflow_dispatch`) for 4-platform tarballs, `SHA256SUMS.txt`, and build provenance attestations.
 
 ---
 
-## 9. Verification Status & Honest Caveats (`0.2.0`)
+## 9. Verification Status & Honest Caveats (`0.2.1`)
 
-- **Automated workspace tests:** `intermesh-core` vector tests (11) + robustness fuzz tests (2), `intermesh-nostr` tests (6), `intermesh` E2E + CLI/KithMoot/NIP-42 tests (13) + unit test (1), and doc-tests (4) pass on Linux and macOS CI.
+- **Automated workspace tests:** `intermesh-core` vector tests (11) + robustness fuzz tests (2), `intermesh-nostr` tests (6), `intermesh` E2E + CLI/KithMoot/NIP-42 tests (13) + unit test (1), and doc-tests (4) pass on Linux and macOS CI (`cargo audit` 0 advisories; `cargo deny check` passing).
 - **Physical radio bench verified:**
   - Live **offline single-host Mode 1** RF bridge: `host-a` `!11223344` -> `EU_868 LongFast` LoRa DM -> `host-b` `!55667788` -> `intermesh 0.2.0` -> `host-b` `intermesh-mc` RF TX (`packets_tx` incremented, `status --json` dedup/airtime recorded, `SIGTERM` clean flush).
   - Live 3-radio bidirectional `EU_868 LongFast` LoRa DM pass across two Macs over Nostr NIP-17/44, plus MeshCore `companion-v1.19.0` USB handshake and restart deduplication.

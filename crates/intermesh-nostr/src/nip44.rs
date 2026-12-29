@@ -3,10 +3,9 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
-use k256::elliptic_curve::sec1::ToEncodedPoint;
+use hmac::{Hmac, KeyInit, Mac};
+use k256::elliptic_curve::sec1::ToSec1Point;
 use k256::{PublicKey, SecretKey};
-use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use zeroize::Zeroize;
 
@@ -17,6 +16,7 @@ const MIN_PLAINTEXT_LEN: usize = 1;
 const MAX_PLAINTEXT_LEN: usize = 65_535;
 const MIN_PAYLOAD_LEN: usize = 99;
 const MAX_PAYLOAD_LEN: usize = 65_603;
+const MAX_B64_PAYLOAD_LEN: usize = 87_472;
 
 /// Computes the NIP-44 v2 shared conversation key `HKDF-Extract("nip44-v2", ECDH_x)`.
 pub fn conversation_key(sk: &[u8; 32], peer_x: &[u8; 32]) -> Result<[u8; 32], NostrError> {
@@ -27,7 +27,7 @@ pub fn conversation_key(sk: &[u8; 32], peer_x: &[u8; 32]) -> Result<[u8; 32], No
     let pk = PublicKey::from_sec1_bytes(&sec1).map_err(|_| NostrError::InvalidPublicKey)?;
     let sk = SecretKey::from_bytes(sk.into()).map_err(|_| NostrError::InvalidSecretKey)?;
     let shared = (pk.to_projective() * *sk.to_nonzero_scalar()).to_affine();
-    let encoded = shared.to_encoded_point(false);
+    let encoded = shared.to_sec1_point(false);
     let x = encoded.x().ok_or(NostrError::InvalidPublicKey)?;
     let (prk, _) = Hkdf::<Sha256>::extract(Some(b"nip44-v2"), x);
     Ok(prk.into())
@@ -40,7 +40,7 @@ pub fn encrypt_random(
     plaintext: &str,
 ) -> Result<String, NostrError> {
     let mut nonce = [0u8; 32];
-    OsRng.fill_bytes(&mut nonce);
+    getrandom::fill(&mut nonce).map_err(|_| NostrError::Nip44("OS CSPRNG unavailable"))?;
     let out = encrypt(sk, peer_x, plaintext, nonce);
     nonce.zeroize();
     out
@@ -84,8 +84,11 @@ pub fn encrypt(
 
 /// Decrypts and authenticates a base64 NIP-44 v2 payload.
 pub fn decrypt(sk: &[u8; 32], peer_x: &[u8; 32], payload_b64: &str) -> Result<String, NostrError> {
-    if payload_b64.is_empty() || payload_b64.starts_with('#') {
-        return Err(NostrError::Nip44("unsupported NIP-44 payload version"));
+    if payload_b64.is_empty()
+        || payload_b64.starts_with('#')
+        || payload_b64.len() > MAX_B64_PAYLOAD_LEN
+    {
+        return Err(NostrError::Nip44("unsupported or oversized NIP-44 payload"));
     }
     let raw = STANDARD
         .decode(payload_b64.as_bytes())
@@ -105,8 +108,7 @@ pub fn decrypt(sk: &[u8; 32], peer_x: &[u8; 32], payload_b64: &str) -> Result<St
     let (mut chacha_key, mut chacha_nonce, mut hmac_key) = message_keys(&conv, &nonce)?;
     conv.zeroize();
 
-    let expected_mac = mac(&hmac_key, &nonce, ct)?;
-    if !constant_time_eq(&expected_mac, tag) {
+    if verify_mac(&hmac_key, &nonce, ct, tag).is_err() {
         chacha_key.zeroize();
         chacha_nonce.zeroize();
         hmac_key.zeroize();
@@ -172,22 +174,18 @@ fn calc_padded_len(unpadded_len: usize) -> usize {
 }
 
 fn mac(key: &[u8; 32], nonce: &[u8; 32], ct: &[u8]) -> Result<[u8; 32], NostrError> {
-    let mut m =
-        <Hmac<Sha256> as Mac>::new_from_slice(key).map_err(|_| NostrError::Nip44("HMAC init"))?;
+    let mut m = Hmac::<Sha256>::new_from_slice(key).map_err(|_| NostrError::Nip44("HMAC init"))?;
     m.update(nonce);
     m.update(ct);
     Ok(m.finalize().into_bytes().into())
 }
 
-fn constant_time_eq(a: &[u8; 32], b: &[u8]) -> bool {
-    if b.len() != 32 {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+fn verify_mac(key: &[u8; 32], nonce: &[u8; 32], ct: &[u8], tag: &[u8]) -> Result<(), NostrError> {
+    let mut m = Hmac::<Sha256>::new_from_slice(key).map_err(|_| NostrError::Nip44("HMAC init"))?;
+    m.update(nonce);
+    m.update(ct);
+    m.verify_slice(tag)
+        .map_err(|_| NostrError::Nip44("invalid MAC"))
 }
 
 fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {

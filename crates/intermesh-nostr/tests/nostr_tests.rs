@@ -159,6 +159,11 @@ fn nip44_v2_round_trip_and_rejection_cases() {
         encrypt(&alice_sk, &bob_pk, &huge, [1u8; 32]),
         Err(NostrError::Nip44(_))
     ));
+    let huge_b64 = "A".repeat(90_000);
+    assert!(matches!(
+        decrypt(&bob_sk, &alice_pk, &huge_b64),
+        Err(NostrError::Nip44(_))
+    ));
 }
 
 #[test]

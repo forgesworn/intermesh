@@ -19,4 +19,4 @@ serde = ["dep:serde"]
 [dependencies]
 bech32 = "0.12"
 serde = { version = "1", features = ["derive"], optional = true }
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }

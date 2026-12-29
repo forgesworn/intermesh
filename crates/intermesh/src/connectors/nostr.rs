@@ -8,6 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use intermesh_core::model::{hex_encode, Message};
@@ -25,6 +26,14 @@ static RUSTLS_INIT: Once = Once::new();
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(45);
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_WS_FRAME_BYTES: usize = 256 * 1024;
+
+fn ws_config() -> WebSocketConfig {
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(MAX_WS_FRAME_BYTES);
+    cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+    cfg
+}
 
 pub fn ensure_rustls_ring_provider() {
     RUSTLS_INIT.call_once(|| {
@@ -55,7 +64,7 @@ pub async fn probe(cfg: &NostrConfig) -> Result<NostrProbe, String> {
     for url in &cfg.relays {
         let (mut ws, _) = timeout(
             PROBE_TIMEOUT,
-            tokio_tungstenite::connect_async(url.as_str()),
+            tokio_tungstenite::connect_async_with_config(url.as_str(), Some(ws_config()), false),
         )
         .await
         .map_err(|_| format!("timed out connecting to relay '{url}'"))?
@@ -324,7 +333,13 @@ fn spawn_relay_worker(
                 break;
             }
 
-            match tokio_tungstenite::connect_async(url.as_str()).await {
+            match tokio_tungstenite::connect_async_with_config(
+                url.as_str(),
+                Some(ws_config()),
+                false,
+            )
+            .await
+            {
                 Ok((ws_stream, _)) => {
                     log_event(log_fmt, "info", "nostr_relay_connected", &url);
                     backoff = Duration::from_secs(1);

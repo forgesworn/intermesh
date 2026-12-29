@@ -2,7 +2,6 @@
 //! and NIP-65 relay list parsing.
 
 use k256::schnorr::{Signature, SigningKey, VerifyingKey};
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -52,7 +51,7 @@ pub fn sign_event(
     content: String,
 ) -> Result<NostrEvent, NostrError> {
     let mut aux = [0u8; 32];
-    OsRng.fill_bytes(&mut aux);
+    getrandom::fill(&mut aux).map_err(|_| NostrError::InvalidSignature)?;
     sign_event_with_aux(sk, created_at, kind, tags, content, &aux)
 }
 
@@ -65,7 +64,8 @@ pub fn sign_event_with_aux(
     content: String,
     aux: &[u8; 32],
 ) -> Result<NostrEvent, NostrError> {
-    let signing_key = SigningKey::from_bytes(sk).map_err(|_| NostrError::InvalidSecretKey)?;
+    let signing_key =
+        SigningKey::from_bytes(sk.into()).map_err(|_| NostrError::InvalidSecretKey)?;
     let pubkey_bytes: [u8; 32] = signing_key.verifying_key().to_bytes().into();
     let pubkey = hex_encode(&pubkey_bytes);
     let id_bytes = compute_event_id(&pubkey, created_at, kind, &tags, &content)?;
@@ -98,7 +98,8 @@ pub fn verify_event(ev: &NostrEvent) -> Result<(), NostrError> {
         return Err(NostrError::InvalidEvent("id does not match content hash"));
     }
 
-    let vk = VerifyingKey::from_bytes(&pubkey_bytes).map_err(|_| NostrError::InvalidPublicKey)?;
+    let vk = VerifyingKey::from_bytes((&pubkey_bytes).into())
+        .map_err(|_| NostrError::InvalidPublicKey)?;
     let sig =
         Signature::try_from(sig_bytes.as_slice()).map_err(|_| NostrError::InvalidSignature)?;
     vk.verify_raw(&id_bytes, &sig)

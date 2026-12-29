@@ -60,7 +60,13 @@ Leading `~/` in `bridge.state_file`, `nostr.nsec_file`, `kithmoot.link_file`, an
 - Two physical radios are required to bridge Meshtastic and MeshCore locally because their LoRa modem presets differ.
 - Heltec V4 boards have an external PA: keep MeshCore `tx_power <= 10` dBm, and run a hardware reset (`esptool --after watchdog-reset`) after changing LoRa params.
 - Enable `allow_nip42_auth = true` only on trusted/self-hosted relays (such as Wok).
-- Verification scope: 37 automated checks (unit, vector, robustness fuzz-style tests, E2E, doc-tests) pass on Linux and macOS; live offline single-host Mode 1 LoRa bridging (`!11223344` -> `EU_868 LongFast` RF -> `!55667788` -> `intermesh-mc` RF TX + `SIGTERM` state flush) and cross-host NIP-17 bridging verified on real radios; OTA MeshCore peer RX awaits a second MeshCore radio.
+- Verification scope: 37 automated checks (33 workspace tests + 4 doc-tests) pass alongside `cargo audit`, `cargo deny check`, and `./scripts/check-licences.sh` on Linux and macOS; live offline single-host Mode 1 LoRa bridging (`!11223344` -> `EU_868 LongFast` RF -> `!55667788` -> `intermesh-mc` RF TX + `SIGTERM` state flush) and cross-host NIP-17 bridging verified on real radios; OTA MeshCore peer RX awaits a second MeshCore radio.
+
+## Author, support, and licence
+
+- Built by **TheCryptoDonkey** under **ForgeSworn** (`MIT License`).
+- Nostr: `npub1mgvlrnf5hm9yf0n5mf9nqmvarhvxkc6remu5ec3vf8r0txqkuk7su0e7q2`
+- Support: GitHub Sponsors (`TheCryptoDonkey`), Ko-fi (`brays`), Geyser (`https://geyser.fund/project/forgesworn`), Lightning (`profusemeat89@walletofsatoshi.com`).
 
 ## Documentation and examples
 

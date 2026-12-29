@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rand_core::{OsRng, RngCore};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::{timeout, Instant};
 
@@ -220,7 +219,7 @@ async fn run_session(
     log_fmt: LogFormat,
     shutdown_rx: &watch::Receiver<bool>,
 ) {
-    let want_id = OsRng.next_u32() | 1;
+    let want_id = getrandom::u32().unwrap_or(1) | 1;
     let Ok(cfg_frame) = frame(&to_radio_want_config(want_id)) else {
         return;
     };
@@ -281,7 +280,7 @@ async fn run_session(
                 continue;
             }
 
-            let pkt_id = OsRng.next_u32() | 1;
+            let pkt_id = getrandom::u32().unwrap_or(1) | 1;
             let raw_packet =
                 match to_radio_text(to, channel, text, pkt_id, cfg.hop_limit, cfg.want_ack) {
                     Ok(p) => p,

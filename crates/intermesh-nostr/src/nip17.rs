@@ -1,6 +1,5 @@
 //! NIP-17 direct messages (NIP-59 gift wrap `1059` -> seal `13` -> rumor `14`).
 
-use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
 
 use intermesh_core::model::hex_encode;
@@ -27,12 +26,14 @@ pub fn gift_wrap(
     let mut seal_nonce = [0u8; 32];
     let mut wrap_nonce = [0u8; 32];
     let mut aux = [0u8; 32];
-    OsRng.fill_bytes(&mut seal_nonce);
-    OsRng.fill_bytes(&mut wrap_nonce);
-    OsRng.fill_bytes(&mut aux);
+    getrandom::fill(&mut seal_nonce).map_err(|_| NostrError::Nip17("OS CSPRNG unavailable"))?;
+    getrandom::fill(&mut wrap_nonce).map_err(|_| NostrError::Nip17("OS CSPRNG unavailable"))?;
+    getrandom::fill(&mut aux).map_err(|_| NostrError::Nip17("OS CSPRNG unavailable"))?;
 
-    let seal_jitter = OsRng.next_u64() % TWO_DAYS_SECS;
-    let wrap_jitter = OsRng.next_u64() % TWO_DAYS_SECS;
+    let seal_jitter =
+        getrandom::u64().map_err(|_| NostrError::Nip17("OS CSPRNG unavailable"))? % TWO_DAYS_SECS;
+    let wrap_jitter =
+        getrandom::u64().map_err(|_| NostrError::Nip17("OS CSPRNG unavailable"))? % TWO_DAYS_SECS;
 
     gift_wrap_with_params(
         sender_sk,

@@ -3,10 +3,9 @@
 
 use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32, Hrp};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use k256::schnorr::signature::{Signer, Verifier};
 use k256::schnorr::{Signature, SigningKey, VerifyingKey};
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
@@ -49,13 +48,13 @@ pub fn decode_nsec(s: &str) -> Result<Zeroizing<[u8; 32]>, NostrError> {
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&data);
     data.zeroize();
-    let _ = SigningKey::from_bytes(&*key).map_err(|_| NostrError::InvalidSecretKey)?;
+    let _ = SigningKey::from_bytes((&*key).into()).map_err(|_| NostrError::InvalidSecretKey)?;
     Ok(key)
 }
 
 /// Derives the 32-byte x-only BIP-340 public key for a valid 32-byte secret key.
 pub fn pubkey_from_secret(secret: &[u8; 32]) -> Result<[u8; 32], NostrError> {
-    let sk = SigningKey::from_bytes(secret).map_err(|_| NostrError::InvalidSecretKey)?;
+    let sk = SigningKey::from_bytes(secret.into()).map_err(|_| NostrError::InvalidSecretKey)?;
     Ok(sk.verifying_key().to_bytes().into())
 }
 
@@ -64,8 +63,8 @@ pub fn pubkey_from_secret(secret: &[u8; 32]) -> Result<[u8; 32], NostrError> {
 pub fn generate_secret() -> Zeroizing<[u8; 32]> {
     let mut key = Zeroizing::new([0u8; 32]);
     loop {
-        OsRng.fill_bytes(key.as_mut());
-        if SigningKey::from_bytes(&*key).is_ok() {
+        getrandom::fill(key.as_mut()).expect("OS CSPRNG unavailable");
+        if SigningKey::from_bytes((&*key).into()).is_ok() {
             return key;
         }
     }
@@ -87,7 +86,8 @@ impl NsecTreeRoot {
 
     /// Creates a tree root from raw 32-byte secret key material via `HMAC-SHA256(nsec, "nsec-tree-root")`.
     pub fn from_nsec_bytes(nsec_bytes: &[u8; 32]) -> Result<Self, NostrError> {
-        let _ = SigningKey::from_bytes(nsec_bytes).map_err(|_| NostrError::InvalidSecretKey)?;
+        let _ =
+            SigningKey::from_bytes(nsec_bytes.into()).map_err(|_| NostrError::InvalidSecretKey)?;
         let mut mac =
             HmacSha256::new_from_slice(nsec_bytes).map_err(|_| NostrError::InvalidSecretKey)?;
         mac.update(NSEC_ROOT_LABEL);
@@ -213,7 +213,7 @@ pub fn create_blind_proof(
     child: &DerivedIdentity,
 ) -> Result<LinkageProof, NostrError> {
     let signing_key =
-        SigningKey::from_bytes(&*root.secret).map_err(|_| NostrError::InvalidSecretKey)?;
+        SigningKey::from_bytes((&*root.secret).into()).map_err(|_| NostrError::InvalidSecretKey)?;
     let master_hex = hex_encode(&root.master_pubkey);
     let child_hex = hex_encode(&child.public_key);
     let attestation = format!("nsec-tree:own|{master_hex}|{child_hex}");
@@ -235,7 +235,7 @@ pub fn create_full_proof(
 ) -> Result<LinkageProof, NostrError> {
     validate_proof_purpose(&child.purpose)?;
     let signing_key =
-        SigningKey::from_bytes(&*root.secret).map_err(|_| NostrError::InvalidSecretKey)?;
+        SigningKey::from_bytes((&*root.secret).into()).map_err(|_| NostrError::InvalidSecretKey)?;
     let master_hex = hex_encode(&root.master_pubkey);
     let child_hex = hex_encode(&child.public_key);
     let attestation = format!(
@@ -267,7 +267,8 @@ pub fn verify_proof(proof: &LinkageProof) -> Result<bool, NostrError> {
     let Some(sig_bytes) = decode_lower_hex::<64>(&proof.signature) else {
         return Ok(false);
     };
-    let vk = VerifyingKey::from_bytes(&master_bytes).map_err(|_| NostrError::InvalidPublicKey)?;
+    let vk = VerifyingKey::from_bytes((&master_bytes).into())
+        .map_err(|_| NostrError::InvalidPublicKey)?;
     let sig =
         Signature::try_from(sig_bytes.as_slice()).map_err(|_| NostrError::InvalidSignature)?;
     Ok(vk.verify(expected.as_bytes(), &sig).is_ok())
